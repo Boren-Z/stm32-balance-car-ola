@@ -336,7 +336,7 @@
               <MiscControls>--no-multibyte-chars</MiscControls>
               <Define>USE_STDPERIPH_DRIVER</Define>
               <Undefine></Undefine>
-              <IncludePath>.\Start;.\User;.\Library;.\Hardware;.\Data;.\Control</IncludePath>
+              <IncludePath>.\Start;.\User;.\Library;.\Hardware;.\Data;.\Control;.\Control_And_Filter_Advance</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -785,16 +785,6 @@
               <FileType>5</FileType>
               <FilePath>.\Data\EncoderFeedback.h</FilePath>
             </File>
-            <File>
-              <FileName>KalmanFilter.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\Data\KalmanFilter.c</FilePath>
-            </File>
-            <File>
-              <FileName>KalmanFilter.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>.\Data\KalmanFilter.h</FilePath>
-            </File>
           </Files>
         </Group>
         <Group>
@@ -811,6 +801,36 @@
               <FilePath>.\Control\PID.h</FilePath>
             </File>
             <File>
+              <FileName>LQR.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Control\LQR.c</FilePath>
+            </File>
+            <File>
+              <FileName>LQR.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Control\LQR.h</FilePath>
+            </File>
+            <File>
+              <FileName>Control_Cascade.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Control\Control_Cascade.c</FilePath>
+            </File>
+            <File>
+              <FileName>Control_Cascade.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Control\Control_Cascade.h</FilePath>
+            </File>
+            <File>
+              <FileName>Control_Motor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Control\Control_Motor.c</FilePath>
+            </File>
+            <File>
+              <FileName>Control_Motor.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Control\Control_Motor.h</FilePath>
+            </File>
+            <File>
               <FileName>Control_Arrangement.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Control\Control_Arrangement.c</FilePath>
@@ -820,20 +840,15 @@
               <FileType>5</FileType>
               <FilePath>.\Control\Control_Arrangement.h</FilePath>
             </File>
-          </Files>
-        </Group>
-        <Group>
-          <GroupName>Control_Advance</GroupName>
-          <Files>
             <File>
-              <FileName>LQR.c</FileName>
+              <FileName>Online_Tuning.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\Control_Advance\LQR.c</FilePath>
+              <FilePath>.\Control\Online_Tuning.c</FilePath>
             </File>
             <File>
-              <FileName>LQR.h</FileName>
+              <FileName>Online_Tuning.h</FileName>
               <FileType>5</FileType>
-              <FilePath>.\Control_Advance\LQR.h</FilePath>
+              <FilePath>.\Control\Online_Tuning.h</FilePath>
             </File>
           </Files>
         </Group>

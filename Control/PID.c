@@ -1,23 +1,19 @@
 #include "stm32f10x.h"
 #include "PID.h"
+#include <math.h>
+
 
 /**
- * [Algorithm layer] PID initialization (external Action interface)
- *
- *   Init's responsibility is "writing parameters into the struct from the
- *   outside" — loose parameters are passed in, Init packs and stores them,
- *   the caller only needs to know the values
- *   Analogous to CODESYS: filling in an FB's parameters field by field,
- *   not passing the whole VAR block in
- *
- *   But the three loops may be called at different frequencies (the speed
- *   loop at 50ms, the angle/angular-velocity loops at 5ms)
- *   A single fixed macro can't serve loops running at different frequencies
- *   Putting DT inside Para_t lets each loop pass in its own call period at
- *   initialization
- *   Only then can the same PID code actually be reused across loops of
- *   different frequencies
- */
+* @brief   PID初始化，将参数装载到结构体当中
+* @param   para PID控制算法参数结构体，P,I,D 的参数，离散时间与积分上下限
+* @param   kp 比例，控制当下
+* @param   ki 积分，控制过去
+* @param   kd 微分，控制将来
+* @param   upper 上限，防止windup
+* @param   lower 下限
+* @param   dt 离散时间步长
+* @retval  void
+*/
 void PID_Init(PID_Para_t* para, float kp, float ki, float kd,
               float upper, float lower, float dt)
 {
@@ -30,85 +26,76 @@ void PID_Init(PID_Para_t* para, float kp, float ki, float kd,
 }
 
 /**
- * [Algorithm layer] Set the target value (external Set interface)
- *
- * Responsibility: called by an outer loop, writes its own output into the inner loop's SP
- *
- */
+* @brief   设置目标值，将参考值装在到PID控制算法状态当中
+* @param   state PID控制算法状态结构体，参考值，误差和输出
+* @param   sp    set point 参考值，提供给PID算法，配合feedback计算误差。
+* @retval  void
+*/
 void PID_SetSP(PID_State_t* state, float sp)
 {
     state->SP = sp;
 }
 
+
 /**
- * [Algorithm layer] PID computation update (external Update interface, called every control period)
- *
- * Discrete PID formula:
- *   err      = SP - FB                        (present: proportional basis)
- *   err_int += err × dt                       (past: integral accumulation)
- *   err_dev  = (err - err_prev) / dt          (future: derivative prediction)
- *   Output   = Kp×err + Ki×err_int + Kd×err_dev
- *
- * [Design decision regarding output clamping]
- *   Output clamping was originally placed inside PID_Update()
- *   Later realized: the output range is a system constraint (the motor's
- *   physical limits), not part of the PID algorithm itself
- *   PID is a pure computational tool and shouldn't know about the
- *   actuator's physical limits
- *   Final decision: output clamping is Control.c's responsibility, after
- *   it calls PID_GetOutput()
- *   Integral clamping stays inside Update() — that's anti-windup, which is
- *   internal to the algorithm
+ * @brief   PID计算更新，开始控制算法迭代
+ * @param   state PID控制算法状态结构体，参考值，误差和输出
+ * @param   para  PID控制算法参数结构体，P,I,D 的参数，离散时间与积分上下限
+ * @param   FB    通过反馈层或外环传入的feedback反馈值。
+ * @retval  void
  */
 void PID_Update(PID_State_t* state, PID_Para_t* para, float FB)
 {
-    /* 1. Compute the current error */
+    /* 1. 计算当前误差 */
     state->Error = state->SP - FB;
 
-    /* First-call guard: only record the error, don't compute an output */
+    /* 第一次调用保护：只记录误差，不计算输出 */
     if(state->is_first)
     {
         state->is_first = 0;
-        state->Error_Previous = state->Error;  // Record the current error
+        state->Error_Previous = state->Error;  // 记录当前误差
         return;
     }
 
     float Error_Derivative;
 
-    /* 2. Integral accumulation (trapezoidal integration) */
+    /* 2. 积分累加（梯形积分，对齐标准代码）*/
+    // state->Error_Integral += state->Error * para->DT;  //旧矩形积分
     state->Error_Integral += (state->Error + state->Error_Previous) * para->DT * 0.5f;
 
-    /* 3. Derivative computation */
+    /* 3. 微分计算 */
     Error_Derivative = (state->Error - state->Error_Previous) / para->DT;
 
-    /* 4. Compute the output */
+    /* 4. 计算输出 */
     state->Output = para->KP * state->Error
                   + para->KI * state->Error_Integral
                   + para->KD * Error_Derivative;
 
-    /* 5. Integral clamping */
+    /* 5. 积分限幅 */
     if(state->Error_Integral > para->Integral_UpperLimit)
         state->Error_Integral = para->Integral_UpperLimit;
     if(state->Error_Integral < para->Integral_LowerLimit)
         state->Error_Integral = para->Integral_LowerLimit;
 
-    /* 6. Update the previous error */
+    /* 6. 更新上次误差 */
     state->Error_Previous = state->Error;
 }
 
 /**
- * [Algorithm layer] Read the PID output (external Get interface); the "export" operation for VAR_OUTPUT
+ * @brief   读取PID输出，对外Get接口
+ * @param   state PID控制算法状态结构体，参考值，误差和输出
+ * @retval  void
  */
 float PID_GetOutput(PID_State_t* state)
 {
     return state->Output;
 }
 
+
 /**
- * [Algorithm layer] Reset PID state (external Reset interface)
- *
- * Zeroes out all runtime state, doesn't affect the already-configured parameters
- * Analogous to CODESYS: resetting an FB only clears VAR, doesn't touch VAR_CONSTANT
+ * @brief   复位PID状态，清零所有运行状态，不影响已配置的参数。类比CODESYS：FB复位只清VAR，不碰VAR_CONSTANT
+ * @param   state PID控制算法状态结构体，参考值，误差和输出
+ * @retval  void
  */
 void PID_Reset(PID_State_t* state)
 {
@@ -118,6 +105,20 @@ void PID_Reset(PID_State_t* state)
     state->Error_Previous = 0;
     state->Output         = 0;
     state->is_first       = 1;
+}
+
+uint8_t PID_SetField(PID_Para_t* para, Control_Field_t field, float value)
+{
+    switch(field)
+    {
+        case PARA_KP:   para->KP = value; break;
+        case PARA_KI:   para->KI = value; break;
+        case PARA_KD:   para->KD = value; break;
+        case PARA_ILIM: para->Integral_UpperLimit =  fabsf(value);
+                        para->Integral_LowerLimit = -fabsf(value); break;
+        default: return 0;
+    }
+    return 1;
 }
 
 

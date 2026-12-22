@@ -8,24 +8,21 @@
 #include "Control_Arrangement.h"
 #include "debugging_USART.h"
 #include "I2C_MPU6050.h"
+#include "Online_Tuning.h"
 #include <stdio.h>
-#include <stdarg.h>
+#include "Control_Motor.h"
 
-
-
-/** [Scheduling layer] Bare-metal multi-task model and state machine configuration */
 
 static void Task_Battery(void)
 {
-    static uint32_t last_battery = 0;
-
+    static uint32_t last_battery = 0; 
     uint32_t now = System_GetTick();
 
     if(now - last_battery >= 10)
     {
         last_battery = now;
 
-        float vbat = Battery_GetVoltage();  // Declared here
+        float vbat = Battery_GetVoltage();
 
         if      (vbat > 7.9f) { LED_GPIO_SetBits(1, 1, 1); }
         else if (vbat > 7.4f) { LED_GPIO_SetBits(0, 1, 1); }
@@ -66,50 +63,18 @@ static void Task_Control(void)
     }
 }
 
-/**
- * [Scheduling layer - internal] Periodic-timer check (static helper)
- *
- * Encapsulates the "static last_tick; now; if(now-last_tick>=period)"
- * pattern that used to be hand-copied into every debug print block.
- * Each call site owns its own *last_tick (declared static at the call
- * site), so multiple independent periods can coexist safely.
- */
-static uint8_t Debug_Every(uint32_t* last_tick, uint32_t period_ms)
-{
-    uint32_t now = System_GetTick();
-    if(now - *last_tick >= period_ms)
-    {
-        *last_tick = now;
-        return 1;
-    }
-    return 0;
-}
-
-/**
- * [Scheduling layer - internal] Formatted debug print (static helper)
- *
- * Wraps sprintf + Debugging_USART_SendString into one call, so a new
- * debug print no longer needs its own "char buf[N]; sprintf(...);
- * Debugging_USART_SendString(buf);" boilerplate.
- */
-static void Debug_Printf(const char* fmt, ...)
-{
-    char buf[80];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-    Debugging_USART_SendString(buf);
-}
-
 static void Task_Debug(void)
 {
-    static uint32_t last_debug = 0;
-    if(Debug_Every(&last_debug, 500))
+    // 命令解析：每次主循环都扫一遍接收缓冲（非阻塞）
+    Online_Tuning_Poll();
+
+    // 遥测：10ms一帧（100Hz），76+4字节在115200下约7.0ms，DMA发送不占CPU
+    static uint32_t last_telemetry = 0;
+    uint32_t now = System_GetTick();
+    if(now - last_telemetry >= 10)
     {
-        IMU_Feedback_t imu;
-        ComplementaryFilter_GetFeedBack(&imu);
-        Debug_Printf("pitch:%.1f\r\n", imu.Pitch);
+        last_telemetry = now;
+        Online_Tuning_SendTelemetry();
     }
 }
 
@@ -134,7 +99,4 @@ void Task_Manager_Run(void)
     Task_Control();
     Task_Debug();
 }
-
-
-
 

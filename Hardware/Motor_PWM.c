@@ -1,16 +1,20 @@
 #include "stm32f10x.h"
-
-
-
-/*[Driver layer] Motor direction control GPIO initialization*/
+/**
+ * ================================================================
+ * [驱动层-内部] 电机方向控制GPIO初始化（static，外部不可见）
+ * ================================================================
+ *
+ */
 static void Motor_GPIO_Init(void)
 {
-    /* GPIOA and GPIOB are both mounted on the APB2 bus*/
+    /* GPIOA和GPIOB均挂载APB2总线 */
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
-    GPIO_InitTypeDef GPIO_InitStructure;  
+    GPIO_InitTypeDef GPIO_InitStructure;  // 只声明一次，后续直接复用
 
+    /* PA1(STBY) + PA9(L_IN1) + PA10(L_IN2) 合并一次Init
+     * 三个引脚模式相同，可以用|合并 */
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
     GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_1 | GPIO_Pin_9 | GPIO_Pin_10;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
@@ -20,74 +24,68 @@ static void Motor_GPIO_Init(void)
     GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5 | GPIO_Pin_7;
     GPIO_Init(GPIOB, &GPIO_InitStructure);
 
-    /* Enable the TB6612, pull STBY high — otherwise the motor won't work */
+    /* 使能TB6612，STBY拉高，否则电机不工作 */
     GPIO_WriteBit(GPIOA, GPIO_Pin_1, Bit_SET);
 }
 
 /**
- * [Driver layer - internal] Left motor PWM initialization (TIM1_CH1, PA8) (static)
- * PWM parameter derivation:
- * System clock 72MHz / prescaler 72 / ARR 100 = 10kHz
- * ARR=99 → CCR range 0~99 → duty-cycle resolution 1%
- * [10kHz was chosen for the PWM frequency]
- * Too low (<1kHz) -> motor buzzes audibly, large current ripple, low efficiency
- * Too high (>100kHz) -> TB6612 switching losses are large, severe heating
- * 10kHz -> above the human hearing limit (near the 20kHz boundary), switching losses acceptable
- *  control period is far below the PWM frequency, motor response is fast enough
-
+ * ================================================================
+ * [驱动层-内部] 左电机PWM初始化（TIM1_CH1，PA8）（static）
+ * ================================================================
+ *
  */
 static void Motor_Left_PWM_Init(void)
 {
-    /* TIM1, PA8 mounted on the APB2 bus — also on APB2 */
+    /* TIM1挂载APB2总线（高速），PA8也在APB2 */
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
 
-    /* PA8 configured as alternate-function push-pull output — 
-     * TIM1 peripheral drives PA8 to output the PWM waveform, CPU is not involved */
+    /* PA8配置为复用推挽输出
+     * TIM1外设控制PA8输出PWM波形，CPU不参与 */
     GPIO_InitTypeDef GPIO_InitStructure;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
     GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_8;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOA, &GPIO_InitStructure);
 
-    /* Time-base configuration: 72MHz/72/100 = 10kHz PWM frequency */
+    /* 时基配置：72MHz/72/100 = 10kHz PWM频率 */
     TIM_TimeBaseInitTypeDef TIM_TimeBaseInitStructure;
-    TIM_TimeBaseInitStructure.TIM_ClockDivision      = TIM_CKD_DIV1;
+    TIM_TimeBaseInitStructure.TIM_ClockDivision     = TIM_CKD_DIV1;
     TIM_TimeBaseInitStructure.TIM_CounterMode        = TIM_CounterMode_Up;
-    TIM_TimeBaseInitStructure.TIM_Period             = 100 - 1;   // ARR = 99
-    TIM_TimeBaseInitStructure.TIM_Prescaler          = 72 - 1;    // 72MHz -> 1MHz
-    TIM_TimeBaseInitStructure.TIM_RepetitionCounter  = 0;         // TIM1-specific, fill with 0 for normal PWM
+    TIM_TimeBaseInitStructure.TIM_Period             = 100 - 1;   // ARR=99
+    TIM_TimeBaseInitStructure.TIM_Prescaler          = 72 - 1;    // 72MHz→1MHz
+    TIM_TimeBaseInitStructure.TIM_RepetitionCounter  = 0;         // TIM1专属，普通PWM填0
     TIM_TimeBaseInit(TIM1, &TIM_TimeBaseInitStructure);
 
-    /* Output compare configuration: PWM1 mode, initial duty cycle 0 */
+    /* 输出比较配置：PWM1模式，初始占空比0 */
     TIM_OCInitTypeDef TIM_OutputCompareInitStructure;
     TIM_OutputCompareInitStructure.TIM_OCMode       = TIM_OCMode_PWM1;
-    TIM_OutputCompareInitStructure.TIM_Pulse        = 0;                        
+    TIM_OutputCompareInitStructure.TIM_Pulse        = 0;                        // CCR初始值，运行时由Motor_Speed_Set更新
     TIM_OutputCompareInitStructure.TIM_OCPolarity   = TIM_OCPolarity_High;
     TIM_OutputCompareInitStructure.TIM_OutputState  = TIM_OutputState_Enable;
     TIM_OutputCompareInitStructure.TIM_OCIdleState  = TIM_OCIdleState_Reset;
-    /* Complementary channel: not used, fully disabled */
+    /* 互补通道：不使用，全部禁用 */
     TIM_OutputCompareInitStructure.TIM_OCNPolarity  = TIM_OCNPolarity_High;
     TIM_OutputCompareInitStructure.TIM_OutputNState = TIM_OutputNState_Disable;
     TIM_OutputCompareInitStructure.TIM_OCNIdleState = TIM_OCNIdleState_Reset;
     TIM_OC1Init(TIM1, &TIM_OutputCompareInitStructure);
-
-    /* Both PWM channels enable the OC preload register. Without it, 
-       an update from TIM_SetCompare1 takes effect immediately (possibly mid PWM-cycle), 
-       truncating or extending the current pulse and causing a current glitch. */
+    /*  两个 PWM 初始化函数都没有启用 OC 预装载寄存器。不启用时，TIM_SetCompare1 的更新立即生效（可能在 PWM
+  周期中途），导致当前脉冲被截断或延长，产生毛刺电流。*/
     TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
-
-    /* TIM1, being an advanced-control timer, must call this */
+    /* TIM1高级定时器必须调用，否则PWM无输出 */
     TIM_CtrlPWMOutputs(TIM1, ENABLE);
     TIM_Cmd(TIM1, ENABLE);
 }
 
 /**
- * [Driver layer] Right motor PWM initialization (TIM4_CH1, PB6)
+ * ================================================================
+ * [驱动层-内部] 右电机PWM初始化（TIM4_CH1，PB6）（static）
+ * ================================================================
+ *
  */
 static void Motor_Right_PWM_Init(void)
 {
-    /* TIM4 is mounted on the APB1 bus, PB6 is on APB2 */
+    /* TIM4挂载APB1总线（低速），PB6在APB2 */
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM4, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
@@ -102,7 +100,7 @@ static void Motor_Right_PWM_Init(void)
     TIM_TimeBaseInitStructure.TIM_CounterMode   = TIM_CounterMode_Up;
     TIM_TimeBaseInitStructure.TIM_Period        = 100 - 1;
     TIM_TimeBaseInitStructure.TIM_Prescaler     = 72 - 1;
-
+    /* 注意：TIM4是通用定时器，没有TIM_RepetitionCounter */
     TIM_TimeBaseInit(TIM4, &TIM_TimeBaseInitStructure);
 
     TIM_OCInitTypeDef TIM_OutputCompareInitStructure;
@@ -111,20 +109,21 @@ static void Motor_Right_PWM_Init(void)
     TIM_OutputCompareInitStructure.TIM_OCPolarity  = TIM_OCPolarity_High;
     TIM_OutputCompareInitStructure.TIM_OutputState = TIM_OutputState_Enable;
     TIM_OutputCompareInitStructure.TIM_OCIdleState = TIM_OCIdleState_Reset;
-    /* TIM4 has no complementary output, so the OCN-related parameters aren't needed */
+    /* 注意：TIM4没有互补输出，不需要OCN相关参数 */
     TIM_OC1Init(TIM4, &TIM_OutputCompareInitStructure);
-    
+    /*  两个 PWM 初始化函数都没有启用 OC 预装载寄存器。不启用时，TIM_SetCompare1 的更新立即生效（可能在 PWM
+  周期中途），导致当前脉冲被截断或延长，产生毛刺电流。*/
     TIM_OC1PreloadConfig(TIM4, TIM_OCPreload_Enable);
-
+    /* 注意：TIM4不需要TIM_CtrlPWMOutputs() */
     TIM_Cmd(TIM4, ENABLE);
 }
 
 /**
- * [Driver layer] Dual-motor initialization (external interface)
- * Wraps the three internal initialization functions, exposing a single unified entry point. 
- * Callers only need to call this one function, without needing to know there are three internal steps. 
- * 
- **/
+ * ================================================================
+ * [驱动层] 双电机初始化（对外Action接口）
+ * ================================================================
+ *
+ */
 void Double_Motors_Init(void)
 {
     Motor_GPIO_Init();
@@ -133,17 +132,14 @@ void Double_Motors_Init(void)
 }
 
 /**
- * [Driver layer] Set dual-motor speed (external Set interface, the sole call site from the algorithm layer)
+ * ================================================================
+ * [驱动层] 设置双电机速度（对外Set接口，算法层唯一调用点）
+ * ================================================================
+ *
  */
 void Motor_Speed_Set(int16_t Left_Speed, int16_t Right_Speed)
 {
-    /* Defensive programming: clamp to prevent exceeding the PWM range. Parameters:
-     * Left_Speed  → Left motor speed, range -100~+100
-     * Right_Speed → Right motor speed, range -100~+100
-     * Positive = forward direction, negative = reverse direction, 0 = brake
-     * The algorithm layer's PID output may exceed the range — the driver layer must protect itself
-     * Principle: an interface must validate its inputs — never assume the caller passes legal values
-     */
+    /* 防御性编程：限幅，防止超出PWM范围 */
     if (Left_Speed  >  100) Left_Speed  =  100;
     if (Left_Speed  < -100) Left_Speed  = -100;
     if (Right_Speed >  100) Right_Speed =  100;
@@ -170,16 +166,11 @@ void Motor_Speed_Set(int16_t Left_Speed, int16_t Right_Speed)
         GPIO_WriteBit(GPIOB, GPIO_Pin_7, Right_Speed > 0 ? Bit_RESET : Bit_SET);
     }
 
-    /*
-     *   Internal mapping:
-     *   |speed| → CCR value (0~99) → PWM duty cycle (0%~99%) → motor speed
-     *   sign of speed → IN1/IN2 levels → motor direction
-     */
-    /* Left motor PWM update: take the absolute value and convert to CCR */
+    /* 左电机PWM更新：取绝对值转换为CCR */
     uint16_t Left_PWM  = (uint16_t)(Left_Speed  < 0 ? -Left_Speed  : Left_Speed)  * 99 / 100;
     TIM_SetCompare1(TIM1, Left_PWM);
 
-    /* Right motor PWM update */
+    /* 右电机PWM更新 */
     uint16_t Right_PWM = (uint16_t)(Right_Speed < 0 ? -Right_Speed : Right_Speed) * 99 / 100;
     TIM_SetCompare1(TIM4, Right_PWM);
 }

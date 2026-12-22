@@ -1,286 +1,435 @@
+/**
+ * @file    Control_Arrangement.c
+ * @author  Boren Zheng
+ * @brief   This file contains all the functions prototypes for the ADC firmware
+ *          library.
+ * @attention
+ *
+ * VAR_INPUT：
+ *   Speed_FB.Left_Speed  左轮速度，来自EncoderFeedback
+ *   Speed_FB.Right_Speed 右
+ *   Imu_FB.Pitch         实际倾角，来自ComplementaryFilter
+ *   Imu_FB.PitchDot      实际角速度
+ *
+ * VAR：
+ *   Para_Velocity/State_Velocity       速度环实例
+ *   Para_Theta/State_Theta             角度环实例
+ *   Para_ThetaDot/State_ThetaDot       角速度环实例
+ *
+ *   Last_Velocity_Tick                 速度环计时器
+ *
+ * VAR_OUTPUT：
+ *   输出直接通过Motor_Speed_Set()写入驱动层
+*/
+
 #include "stm32f10x.h"
 #include "Control_Arrangement.h"
-#include "ADC_Battery.h"  // Needed for Battery_GetVoltage()
 #include "PID.h"
 #include "ComplementaryFilter.h"
 #include "EncoderFeedback.h"
 #include "SYSTEM_TIM.h"
-#include "Motor_PWM.h"
 #include <math.h>
-#include <stdio.h>
-#include "debugging_USART.h"
-#include "Motor_Encoder.h"
+#include "Control_Motor.h"
+#include "Control_Cascade.h"
+#include "LQR.h"
 
-/* ============================================================
- * VAR_INPUT (read via the feedback layer's Get interfaces):
- *   Speed_FB.Left_Speed          → left wheel speed, from EncoderFeedback
- *   Speed_FB.Right_Speed         → right wheel speed, from EncoderFeedback
- *   Imu_FB.Pitch                 → actual tilt angle, from ComplementaryFilter
- *   Imu_FB.PitchDot              → actual angular velocity, from ComplementaryFilter
- *
- * VAR (internal state, static):
- *   Para_Velocity/State_Velocity → velocity loop PID instance
- *   Para_Theta/State_Theta       → angle loop PID instance
- *   Para_ThetaDot/State_ThetaDot → angular velocity loop PID instance
- *   Last_Velocity                → velocity loop timer
- *
- * VAR_OUTPUT:
- *   None (output is written directly to the driver layer via Motor_Speed_Set(), not exposed externally)
- * ============================================================ */
-extern float omega_ref;
+#define TILT_LIMIT_DEG      45.0f   // 倾角超过此值自动关电机（°）
+#define START_WINDOW_DEG    3.0f    // 待命启动窗口，使能后倾角进入平衡点±START_WINDOW_DEG
+#define START_MAX_RATE      0.15f   // rad/s。路过平衡点触发控制
+#define START_HOLD_CYCLES   20      
+#define START_MAX_WHEEL     1.0f    // rad/s，启动时轮速上限
 
-static PID_Para_t  Para_Velocity;
-static PID_State_t State_Velocity;
-
-static PID_Para_t  Para_Theta;
-static PID_State_t State_Theta;
-
-static PID_Para_t  Para_ThetaDot;
-static PID_State_t State_ThetaDot;
-
-static PID_Para_t  Para_MotorOmega_L;
-static PID_State_t State_MotorOmega_L;
-
-static PID_Para_t  Para_MotorOmega_R;
-static PID_State_t State_MotorOmega_R;
-
-static PID_Para_t  Para_Turn;
-static PID_State_t State_Turn;
-static float omega_ref = 0.0f;
+/* PID专属 */
+static PID_Para_t  Para_Turn;   
+static PID_State_t State_Turn;  
 
 
+static uint8_t Control_Mode = 1;    // 0是串级PID，1是LQR
+
+/* LQR专属 */
+static float x = 0.0f;      //LQR专属，车身位置
+static float yaw = 0.0f;
+// static float yaw_dv = 0.0f;//轮速差
+
+static LQR_Para_t  Para_LQR_Pitch;
+static LQR_State_t State_LQR_Pitch;
+
+// static LQR_Para_t  Para_LQR_YAW;
+// static LQR_State_t State_LQR_YAW;
+
+
+
+static float omega_ref = 0.0f;          // 加在函数开头,角速度，而不是角度
+static uint8_t motor_enabled = 0;
+static float Omega_Limit = 25.0f;   
+// static float Omega_Diff_Limit = 10;
+static float Dbg_x_dot = 0.0f;      // 遥测快照
+static float Dbg_v = 0.0f;
+static float Dbg_acc = 0.0f;
+static float Dbg_omega_diff = 0.0f;
+static uint8_t Start_Pending = 0;
+static uint8_t Upright_Count = 0;
+static float Pitch_Zero_Deg = 1.0f;         // 机械零点
+static uint32_t Last_Integrate_Time = 0;    // omega_ref积分用的上次时间戳
+
+/**
+ * @brief   横向五层当中的Get类型函数，用于得到参考轮速以供遥测等上层使用
+ * @param   void
+ * @retval  float omega_ref 参考轮速
+ */
 float Control_GetOmegaRef(void)
 {
     return omega_ref;
 }
 
-
 /**
- * [Algorithm layer] Control initialization (external Action interface)
- *
- *
- *   [Values redacted — kept private]
- *   The Kp/Ki/Kd gains and integral clamping limits below were tuned
- *   experimentally for this specific vehicle and are intentionally left
- *   as 0.0f placeholders rather than published. Fill in your own tuned
- *   values before running. DT is left as-is since it's a scheduling-cadence
- *   constant, not a tuned value (see Task_Manager.c / main.c for the 5ms/1ms cadence)
+ * @brief   串级控制初始化，对所有需要调用PID的对象实例化，将调试的参数进行赋值
+ * @param   void
+ * @retval  void
  */
 void Control_Init(void)
 {
-    // Velocity loop (outermost loop, 5ms)
-    PID_Init(&Para_Velocity, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.005f);
+    Control_Cascade_Init();
 
-    // Angle loop (middle loop, 5ms)
-    PID_Init(&Para_Theta,     0.0f,  0.0f,  0.0f, 0.0f,    0.0f,    0.005f);
+    LQR_Init(&Para_LQR_Pitch,   10.0f, -5.7735f, -6.5699f, -21.2637f, -2.3519f);
 
-    // Angular velocity loop (innermost loop, 5ms)
-    PID_Init(&Para_ThetaDot,  0.0f, 0.0f, 0.0f, 0.0f,    0.0f,    0.005f);
+    // LQR_Init(&Para_LQR_YAW,     5.0f, 1.15470f, 0.87061f, 0.0f, 0.0f);//1.15470f, 0.87061f
 
-    // Motor speed loop (4th loop, 1ms)
-    PID_Init(&Para_MotorOmega_L, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.001f);
-    PID_Init(&Para_MotorOmega_R, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.001f);
+    // 电机转向环控制
+    PID_Init(&Para_Turn,        1.0f,  0.0f,  0.0f, 15.0f,  -15.0f,  0.005f);
 
-    PID_Init(&Para_Turn,      0.0f,  0.0f,  0.0f, 0.0f, 0.0f, 0.005f);
-
+    Control_Motor_Init();
 }
 
-/*
-    * [Algorithm layer] Control update (external Update interface, called by the scheduling layer every 5ms)
-    *
-    * Cascade execution order:
-    *   1. Read all feedback quantities from the feedback layer
-    *   2. Velocity loop (50ms): computes the target tilt angle → SetSP for the angle loop
-    *   3. Angle loop (5ms): computes the target angular velocity → SetSP for the angular velocity loop
-    *   4. Angular velocity loop (5ms): computes the final control quantity → Motor_Speed_Set()
-*/
+/**
+ * @brief   串级PID控制更新，主要任务，提供给调度层调用
+ * @param   void
+ * @retval  void
+ */
 void Control_Update(void)
 {
+    // 手指离开车身后电机启动，消抖算法
+    static uint8_t btn_stable = 1;      // 已经确认过的按键状态
+    static uint8_t btn_count  = 0;      // 当下的按键状态和已经确认过的，有几次不一致。
 
-    /* Button enable (PA11, active low). Motors are off by default at power-on; one button press starts control */
-    static uint8_t motor_enabled = 0;
-    if(GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_11) == Bit_RESET)
+    // 读取GPIO电平，检测当下按钮是否为上拉
+    uint8_t btn_now = (GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_11) == Bit_SET);
+
+    if(btn_now != btn_stable)                   
     {
-        motor_enabled = !motor_enabled;
-        Control_Reset();
-        // Debounce
-        while(GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_11) == Bit_RESET);
+        if(++btn_count >= 4)                    // 如果连续四次不一致（变化触发）
+        {
+            btn_stable = btn_now;               // 当下的状态变为确认状态
+            btn_count  = 0;                     
+            if(btn_stable == 1)                
+            {
+                motor_enabled = !motor_enabled; 
+                Start_Pending = motor_enabled;  // 当确认电机开启先待命，扶正后启动
+                Upright_Count = 0;
+                Control_Reset();                // 控制算法重置
+            }
+        }
     }
+    else btn_count = 0;
 
-    if(motor_enabled == 0)
+    // 电机关闭时允许陀螺仪在后台刷新零偏，平衡中禁止
+    ComplementaryFilter_SetRecalibAllowed(motor_enabled == 0); //|| Start_Pending
+
+    if(motor_enabled == 0)      // 在电机尚未使能的时候设置速度归0
     {
-        Motor_Speed_Set(0, 0);
+        Control_Motor_Stop();
         return;
     }
 
-/*
-    * Step 1: Read all feedback quantities from the feedback layer. Strictly follows the five-layer-tower principle: the algorithm layer only calls feedback-layer interfaces, never reaches across to the driver layer
-*/
+    /**
+     * @note 第一步：从反馈层读取所有反馈量。
+     */
     SpeedFeedback  Speed_FB;
     IMU_Feedback_t Imu_FB;
+
+    // 使用在算法层当中，使用反馈层的Get函数得到反馈量。
     EncoderFeedback_GetSpeed(&Speed_FB);
     ComplementaryFilter_GetFeedBack(&Imu_FB);
 
-/*
-    * Step 2: Tilt-angle safety protection. Stop immediately if the tilt angle exceeds 45°, preventing the motors from running at full speed while the robot is falling
-*/
+    // 待命→启动：使能后先不出力，等车被扶到平衡点附近且基本不转，才真正开始控制
+    if(Start_Pending)
+    {
+        // 轮子基本不转：车在地上被推着走时启动，速度环第一下就会猛拉
+        if(fabsf(Imu_FB.Pitch - Pitch_Zero_Deg) < START_WINDOW_DEG &&
+           fabsf(Imu_FB.PitchDot) < START_MAX_RATE &&
+           fabsf(0.5f * (Speed_FB.Left_Speed + Speed_FB.Right_Speed)) < START_MAX_WHEEL)
+        {
+            if(++Upright_Count >= START_HOLD_CYCLES)
+            {
+                Start_Pending = 0;
+                Control_Reset();        
+            }
+        }
+        else Upright_Count = 0;
 
-    float theta     = Imu_FB.Pitch * (3.1415926f / 180.0f);
+        if(Start_Pending) 
+        {
+            Control_Motor_Stop();
+            return;
+        }
+    }
+
+    // 倾角保护，超过TILT_LIMIT_DEG自动关机
+    if(fabsf(Imu_FB.Pitch) > TILT_LIMIT_DEG)// 如果俯仰角绝对值超过了限度
+    {
+        motor_enabled = 0;                  // 电机失能
+        Control_Reset();                    // 控制率重置
+        Control_Motor_Stop();              // 电机速度归零
+        return;
+    }
+
+    /**
+     * @note 第二步：单位换算——度→弧度
+     */
+    float theta     = (Imu_FB.Pitch - Pitch_Zero_Deg) * (3.1415926f / 180.0f);//倾角减去机械零点
     float theta_dot = Imu_FB.PitchDot;
 
-/*
-    * Step 3: Speed correction — remove the "false wheel speed" produced by tilting.
-    * When the balance car's body tilts, even without any real forward
-    * translation, the motion of the center of mass also drives the wheels
-    * to turn — this portion of rotation is "forced" and doesn't mean the
-    * car is actually moving forward.
-    * If this isn't removed, the velocity loop will misjudge the actual
-    * speed and make the wrong correction.
-*/
-    static const float g  = 9.8f;
-    static const float lp = 0.062f;                 // Distance from wheel axle to center of mass (0.062m)
-    static const float rw = 0.032f;                 // Wheel radius (0.032m)
-
-    /* False wheel speed produced by the center of mass rotating about the wheel axle: */
+    /**
+     * @note 第三步：速度补正，剔除倾斜产生的"虚假轮速"
+     */
+    static const float lp = 0.062f;
+    static const float rw = 0.032f;
+    // 定义轮速为左右电机速度平均
     float omega  = 0.5f * (Speed_FB.Left_Speed + Speed_FB.Right_Speed);
-    float omega2 = -theta_dot * (lp + rw) / rw;    // -theta_dot: the tilt direction is opposite to the wheel-speed direction
-    float omega1 = omega - omega2;                 // True wheel speed = measured wheel speed - false wheel speed
-    float x_dot  = omega1 * rw;                    // True linear speed = true wheel speed × wheel radius
+    // 虚假轮速：-[倾角角速度 * (摆长+轮半径)] / 轮半径
+    // 假设质心不动、只是车身以theta_dot转动时，编码器也会读到的轮速
+    float omega2 = -theta_dot * (lp + rw) / rw;
+    // 真实轮速
+    float omega1 = omega - omega2;
+    // 编码器反馈的角速度 真实轮速×轮半径 = 质心水平速度（m/s）
+    float x_dot  = omega1 * rw;
+    Dbg_x_dot = x_dot;
 
-/*
-    * Step 4: Velocity loop
-    * Conversion from velocity-loop output to target tilt angle:
-    * Newton's second law: F = ma, horizontal force = mg×tan(theta)
-    * Therefore: a = g×tan(theta) → theta = atan(a/g)
-*/
-    static uint32_t Last_Velocity = 0;
-    uint32_t now = System_GetTick();
+    /*计算质心运行速度，为LQR算法做准备而不是串级PID*/
+    float v = x_dot - lp* theta_dot;                        // LQR专用车身速度
+    Dbg_v = v;
 
-    if(now - Last_Velocity >= 5)
+        uint32_t now = System_GetTick();
+
+    float dt = (now - Last_Integrate_Time) * 0.001f;        // 时间切片
+    uint8_t dt_ok = (Last_Integrate_Time != 0 && dt > 0.0f && dt <= 0.02f);
+    Last_Integrate_Time = now;
+
+    if(dt_ok)
     {
-        Last_Velocity = now;
-        PID_Update(&State_Velocity, &Para_Velocity, x_dot);
-        float theta_ref = atanf(PID_GetOutput(&State_Velocity) / g);
-        PID_SetSP(&State_Theta, theta_ref);
+        x += v * dt;// LQR专用车身位置
+        
+        yaw += Imu_FB.YawDot * dt;
     }
 
-/*
-    * Step 5: Angle loop
-    * FB = theta (actual tilt angle, radians)
-    * SP = theta_ref (target tilt angle output by the velocity loop, radians)
-    * Output = theta_dot_ref (target angular velocity, rad/s)
-*/
-    PID_Update(&State_Theta, &Para_Theta, theta);
-    float theta_dot_ref = PID_GetOutput(&State_Theta);
-    PID_SetSP(&State_ThetaDot, theta_dot_ref);
+    float x_dot_dot_ref;
+    // 第四步，控制执行逻辑
+    if (Control_Mode == 0)
+    {
+        x_dot_dot_ref = Control_Cascade_Update(theta, theta_dot, x_dot);
+    }
+    else 
+    {
+        LQR_Update(&State_LQR_Pitch, &Para_LQR_Pitch,x, v, theta, theta_dot);
+        x_dot_dot_ref = LQR_GetOutput(&State_LQR_Pitch);
+    }
+    Dbg_acc = x_dot_dot_ref;
 
-/*
-    * Step 6: Angular velocity loop
-    * FB = theta_dot (actual angular velocity, rad/s)
-    * SP = theta_dot_ref (target angular velocity output by the angle loop, rad/s)
-    * Output = theta_dot_dot_ref (target angular acceleration, rad/s²)
-*/
-    PID_Update(&State_ThetaDot, &Para_ThetaDot, theta_dot);
-    float theta_dot_dot_ref = PID_GetOutput(&State_ThetaDot);
-
-/*
-    * Step 7: Inverse solve → wheel speed → PWM
-*/
-    // Inverted-pendulum equation of motion:
-    float x_dot_dot_ref = (g * sinf(theta) - theta_dot_dot_ref * lp) / cosf(theta);
-
-    static uint32_t last_time = 0;
-    float dt = (now - last_time) * 0.001f;
-    if(last_time != 0)
-    {   // Integrating linear acceleration gives wheel speed:
+    /**
+     * @note 通过逆解得到的参考线加速度积分得到参考轮速，完成从车身移速相关解算到车身角度相关，
+     *       在从车身角度相关逆解为轮子线相关。
+     */
+    if(dt_ok)
+    {
         omega_ref += (1.0f / rw) * x_dot_dot_ref * dt;
     }
-    last_time = now;
 
-    // Clamp omega_ref — prevents the integrator from running away.
-    // [Value redacted — kept private] The actual limit was tuned
-    // experimentally for this vehicle; left as 0.0f here, fill in your own.
-    if(omega_ref >  0.0f) omega_ref =  0.0f;
-    if(omega_ref < 0.0f) omega_ref = 0.0f;
+    // 轮速限幅
+    if(omega_ref >  Omega_Limit) omega_ref =  Omega_Limit;
+    if(omega_ref < -Omega_Limit) omega_ref = -Omega_Limit;
 
-    // Turn loop: reads yaw angular velocity, computes the differential correction amount
+    /**
+     * @note 第五步：转向环，读取偏航角速度，计算差速修正量
+     */
+    float omega_diff;
     PID_Update(&State_Turn, &Para_Turn, Imu_FB.YawDot);
-    float omega_diff = PID_GetOutput(&State_Turn);
+    omega_diff = PID_GetOutput(&State_Turn);          // pid输出为左右轮差速（rad/s）
 
-    // Left/right wheel differential output (turn-loop correction)
-    PID_SetSP(&State_MotorOmega_L, omega_ref + omega_diff);
-    PID_SetSP(&State_MotorOmega_R, omega_ref - omega_diff);
+    // 偏航LQR（已停用，两种模式都用转向PID）
+    // if (Control_Mode == 0)
+    // {
+    //     PID_Update(&State_Turn, &Para_Turn, Imu_FB.YawDot);
+    //     omega_diff = PID_GetOutput(&State_Turn);          // pid输出为左右轮差速（rad/s）
+    // }
+    // else
+    // {
+    //     LQR_Update(&State_LQR_YAW, &Para_LQR_YAW, yaw, Imu_FB.YawDot, 0.0f, 0.0f);
+    //
+    //     float u2 = LQR_GetOutput(&State_LQR_YAW);
+    //
+    //     if(dt_ok)
+    //     {
+    //         yaw_dv += u2 * dt;
+    //     }
+    //
+    //     omega_diff = yaw_dv/(2 * rw);
+    //
+    //     if(omega_diff >  Omega_Diff_Limit) omega_diff =  Omega_Diff_Limit;
+    //     if(omega_diff < -Omega_Diff_Limit) omega_diff = -Omega_Diff_Limit;
+    //     yaw_dv = omega_diff * (2 * rw);
+    // }
+
+    Dbg_omega_diff = omega_diff;
+
+    // 左右轮目标轮速交给电机模块（转向环修正）
+    Control_Motor_SetRef(omega_ref + omega_diff, omega_ref - omega_diff);
 }
 
 
 
-/**
- * [Algorithm layer] Motor speed closed loop (4th loop, external Update interface, called by Task_Manager every 1ms)
- *
- *   The three-loop control logic outputs omega_ref (target wheel speed, rad/s)
- *   But Motor_Speed_Set() needs a PWM duty cycle (-100~100)
- *   Directly using omega_ref × a coefficient is open-loop; changes in
- *   battery voltage would cause:
- *     the same PWM producing a faster speed on a full battery, and a
- *     slower speed on a nearly depleted one
- *     control effectiveness drifting with battery voltage, unable to balance stably
- *
- * [How the 4th loop works]
- *   SP = omega_ref (target wheel speed output by the three-loop cascade)
- *   FB = actual wheel speed (measured by the encoder)
- *   PID output = voltage Ua (in V)
- *   PWM duty cycle = Ua / Vbat × 100% → dividing by battery voltage compensates for voltage changes, keeping speed stable
- */
-void Control_Motor_Update(void)
-{
-    // Read the actual wheel speed (feedback-layer interface)
-    SpeedFeedback Speed_FB;
-    EncoderFeedback_GetSpeed(&Speed_FB);
-
-    // 4th-loop PID computation, outputs voltage Ua (in V)
-    PID_Update(&State_MotorOmega_L, &Para_MotorOmega_L, Speed_FB.Left_Speed);
-    PID_Update(&State_MotorOmega_R, &Para_MotorOmega_R, Speed_FB.Right_Speed);
-
-    float ua_l = PID_GetOutput(&State_MotorOmega_L);
-    float ua_r = PID_GetOutput(&State_MotorOmega_R);
-
-    // Read battery voltage, to compensate for voltage changes
-    float vbat = Battery_GetVoltage();
-    // [Value redacted — kept private] Prevents dividing by a near-zero
-    // value; the actual floor was tuned experimentally, left as 0.0f here.
-    if(vbat < 0.0f) vbat = 0.0f;
-
-    // Convert to a PWM duty-cycle output
-    int16_t duty_l = (int16_t)(ua_l / vbat * 100.0f);
-    int16_t duty_r = (int16_t)(ua_r / vbat * 100.0f);
-
-    Motor_Speed_Set(duty_l, duty_r);
-}
-
 
 /**
- * [Algorithm layer] Set the target speed (external Set interface, called by Bluetooth/external sources)
- * Receives an external speed command, writes it into the velocity loop's SP
+ * @brief   设置目标速度，为蓝牙模块做准备
+ * @param   speed 移动线速度
+ * @retval  void
  */
 void Control_SetMoveSpeed(float speed)
 {
-    PID_SetSP(&State_Velocity, speed);
+    Control_Cascade_SetSpeed(speed);
 }
 
 /**
- * [Algorithm layer] Reset all PID state (external Reset interface)
- * Zeroes out the runtime state of the three loops, doesn't affect already-tuned parameters
- * When it's called: mode switching, error recovery, restarting balance
+ * @brief   复位所有PID状态，在模式切换、异常恢复、重新启动平衡时，清零所有环的运行状态。
+ * @param   void
+ * @retval  void
  */
 void Control_Reset(void)
 {
     omega_ref = 0.0f;
-    PID_Reset(&State_Velocity);
-    PID_Reset(&State_Theta);
-    PID_Reset(&State_ThetaDot);
-    PID_Reset(&State_MotorOmega_L);
-    PID_Reset(&State_MotorOmega_R);
-    PID_Reset(&State_Turn);
+    Control_Cascade_Reset();
+    LQR_Reset(&State_LQR_Pitch);
+    Control_Motor_PID_Reset();
 
+    PID_Reset(&State_Turn);
+    
+    // LQR_Reset(&State_LQR_YAW);
+    Dbg_x_dot = 0.0f;
+    Dbg_v = 0.0f;
+    Dbg_acc = 0.0f;
+    Dbg_omega_diff = 0.0f;
+    Last_Integrate_Time = 0;
+    x = 0;
+    yaw = 0;
+    // yaw_dv = 0.0f;
 }
+
+/******************************** 本地路由 **********************************/
+
+
+uint8_t Control_SetMode(uint8_t mode)
+{
+    if (mode != 1 && mode !=0) return 0;
+
+    if (motor_enabled == 1 && Start_Pending == 0) return 0;
+
+    if (mode != Control_Mode)
+    {
+        /* code */
+        Control_Mode = mode;
+        Control_Reset();
+    }
+    
+    return 1;
+}
+
+
+
+/**
+ * @brief   在线修改PID参数，对上位机调参调用，只改PID参数不碰控制算法内部状态。
+ * @param   loop 状态机枚举，在不同的控制环当中，读取当下PID参数。
+ * @param   field 状态机枚举，装载当下工作的PID具体参数。
+ * @param   value 正在工作的PID参数供上位机调用。
+ * @retval  1：设置成功   0：环或字段非法
+ */
+uint8_t Control_SetPara(Control_Loop_t loop, Control_Field_t field, float value)
+{
+    switch(loop)
+    {
+        case LOOP_VELOCITY: return Control_Cascade_SetPara(CASCADE_VEL,      field, value);
+        case LOOP_THETA:    return Control_Cascade_SetPara(CASCADE_THETA,    field, value);
+        case LOOP_THETADOT: return Control_Cascade_SetPara(CASCADE_THETADOT, field, value);
+        case LOOP_MOTOR:    return Control_Motor_SetPara(field, value);
+        case LOOP_TURN:     return PID_SetField(&Para_Turn, field, value);
+        default:            return 0;
+    }
+}
+
+/**
+ * @brief   在线设置机械零点
+ * @param   zero_deg 设置机械零点，边界为15 deg
+ * @retval  1：设置成功   0：设置参数越界
+ */
+uint8_t Control_SetPitchZero(float zero_deg)
+{
+    if(zero_deg < -15.0f || zero_deg > 15.0f) return 0;
+    Pitch_Zero_Deg = zero_deg;
+    return 1;
+}
+
+/**
+ * @brief   在线修改目标轮速限幅
+ * @param   limit 设置轮速幅值，下边界为1，上边界为40
+ * @retval  1：设置成功   0：设置参数越界
+ */
+uint8_t Control_SetOmegaLimit(float limit)
+{
+    if(limit < 1.0f || limit > 40.0f) return 0;
+    Omega_Limit = limit;
+    return 1;
+}
+
+/**
+* @brief   上位机使能/急停电机
+* @param   enable 如果输入与当下电机工作状态不符，则进入待命，且重置控制状态
+* @retval  void
+*/
+void Control_SetEnable(uint8_t enable)
+{
+    enable = enable ? 1 : 0;
+    if(enable != motor_enabled)
+    {
+        motor_enabled = enable;
+        Start_Pending = enable;         // 与按键一致：先待命，扶正后自动启动
+        Upright_Count = 0;
+        Control_Reset();
+        Control_Motor_Stop(); 
+    }
+}
+
+/**
+* @brief   导出串级中间量
+* @param   out 串级各环的中间量快照，供遥测使用。
+* @retval  void
+*/
+void Control_GetDebug(Control_Debug_t* out)
+{
+    if(out == 0) return;
+
+    Cascade_Debug_t cascade;
+    Control_Cascade_GetDebug(&cascade);
+
+    out->theta_ref     = cascade.theta_ref;
+    out->theta_dot_ref = cascade.theta_dot_ref;
+    out->x_dot         = Dbg_x_dot;
+    out->x_dot_ref     = cascade.x_dot_ref;
+    out->omega_ref     = omega_ref;
+    out->enabled       = motor_enabled ? (Start_Pending ? 2 : 1) : 0;   // 0关 1运行 2待命
+    out->x             = x;
+    out->v             = Dbg_v;
+    out->acc_ref       = Dbg_acc;
+    out->mode          = Control_Mode;
+    out->yaw           = yaw;
+    out->omega_diff    = Dbg_omega_diff;
+}
+
 

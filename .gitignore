@@ -1,6 +1,7 @@
 # Compilation artifacts
 Objects/
 Listings/
+build_log.txt
 
 # Personal Editor/Debugger Configuration
 .vscode/
@@ -8,5 +9,18 @@ DebugConfig/
 *.uvoptx
 *.uvguix.*
 *.pdb
+.clangd
 
 keilkill.bat
+
+# Private notes (kept local only)
+CLAUDE.md
+Tools/调参记录.md
+Tools/重构与LQR记录.md
+zh_backup/
+
+# Tuner runtime files
+Tools/logs/
+Tools/tuner_params.json
+__pycache__/
+*.pyc

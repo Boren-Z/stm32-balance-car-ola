@@ -12,114 +12,53 @@
 #include "Control_Arrangement.h"
 #include <stdio.h>
 
-/**
- *   - Main function
- *
- * Architecture: 5-layer "OLA" tower + defensive programming.
- * See README.md for the full architecture breakdown, design principles,
- * and the foreground/background scheduling model.
- *
- * Five-layer overview (top to bottom):
- *   Monitoring → Scheduling → Algorithm → Feedback Processing → Driver
- */
-
 int main(void)
 {
-/* 
-    * [1] NVIC priority grouping 
-*/
+    /* [1] NVIC优先级分组（全局配置，必须最先调用）*/
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
-
-/*
-    * [2] LED GPIO initialization
-    * Driver layer: PA4/PA5/PA6 push-pull output
-    * Serves: the monitoring layer's battery-indicator logic
-*/
+    /* [2] LED GPIO初始化*/
     LED_GPIO_Init();
-
-/*  * [3] Debug UART initialization
-    * Driver layer: USART2, 115200 8N1
-    * Spans every layer: every layer can output debug data over the UART
-*/
+    /* [3] 调试串口初始化 */
     Debugging_USART_Init();
     Debugging_USART_SendString("step1: USART OK\r\n");
-
-/*
-    * [4] ADC trigger timer initialization
-    * Driver layer: TIM2, 10ms period, TRGO triggers the ADC injected group
-*/
+    /* [4] ADC触发定时器初始化 */
     ADC_Battery_TIM_Init();
     Debugging_USART_SendString("step2: ADC_TIM OK\r\n");
-
-/*
-    * [5] ADC initialization
-    * Driver layer: ADC1 injected group
-*/
+    /* [5] ADC初始化*/
     ADC_Battery_Init();
-    Debugging_USART_SendString("step3: ADC OK\r\n");
-
-/*
-    * [6] ADC interrupt controller initialization (preemption priority 2)
-*/
+    Debugging_USART_SendString("step3: ADC OK\r\n");    
+    /* [6] ADC中断控制器初始化（抢占优先级2）*/
     NVIC_Battery_Init();
     Debugging_USART_SendString("step4: NVIC_Battery OK\r\n");
-
-/*
-    * [7] System time base initialization
-*/
+    /* [7] 系统时基初始化*/
     System_Init();
     Debugging_USART_SendString("step6: System OK\r\n");
-
-/*
-    * [9] Motor driver initialization
-*/
+    /* [9] 电机驱动初始化 */
     Double_Motors_Init();
     Debugging_USART_SendString("step7: Motors OK\r\n");
-
-/*
-    * [10] Encoder initialization
-*/
+    /* [10] 编码器初始化 */
     Encoder_Init();
     Debugging_USART_SendString("step8: Encoder OK\r\n");
-
-/*
-    * [11] MPU6050 initialization
-*/
+    /* [11] MPU6050初始化 */
     I2C_MPU6050_Init();
     Debugging_USART_SendString("step9: MPU6050 OK\r\n");
-
-/*
-    * [12] Complementary filter initialization
-*/
+    /* [12] 互补滤波初始化 */
     ComplementaryFilter_Init();
     Debugging_USART_SendString("step10: Filter OK\r\n");
-
-/*
-    * [13] Control layer initialization
-*/
+    /* [13] 控制层初始化 */
     Control_Init();
     Debugging_USART_SendString("step11: Control OK\r\n");
 
-/*
-     * Main loop (background scheduler)
-     * Scans through all tasks sequentially, each task decides for itself whether it should run
-     * Not preemptive, a cooperative scheduler
-*/
-    /* [14] Motor enable/disable button, toggled by Control_Update() */
+    
     GPIO_InitTypeDef GPIO_InitStructure;
     GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_11;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOA, &GPIO_InitStructure);
-
-
-
+    
     while(1)
-    {   // The scheduling layer's sole entry point, all tasks are scheduled here uniformly
-        Task_Manager_Run();  
+    {
+        Task_Manager_Run();  // 调度层唯一入口，所有任务在此统一调度
     }
 }
-
-
-
 
