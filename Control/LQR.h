@@ -6,15 +6,13 @@
 
 typedef struct 
 {
-    /* data */
-    float K[4];
-    float U_limit;
+    float K[4];         // [x, v, theta, theta_dot]
+    float U_limit;      // m/s^2
 } LQR_Para_t;
 
 typedef struct 
 {
-    /* data */
-    float u;
+    float u;            // Target linear acceleration (m/s^2)
 } LQR_State_t;
 
 

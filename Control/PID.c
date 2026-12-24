@@ -4,16 +4,16 @@
 
 
 /**
-* @brief   PID初始化，将参数装载到结构体当中
-* @param   para PID控制算法参数结构体，P,I,D 的参数，离散时间与积分上下限
-* @param   kp 比例，控制当下
-* @param   ki 积分，控制过去
-* @param   kd 微分，控制将来
-* @param   upper 上限，防止windup
-* @param   lower 下限
-* @param   dt 离散时间步长
-* @retval  void
-*/
+  * @brief  [Control] Load the PID parameters.
+  * @param  para: PID parameters
+  * @param  kp: proportional gain
+  * @param  ki: integral gain
+  * @param  kd: derivative gain
+  * @param  upper: integral upper limit
+  * @param  lower: integral lower limit
+  * @param  dt: sample time (s)
+  * @retval None
+  */
 void PID_Init(PID_Para_t* para, float kp, float ki, float kd,
               float upper, float lower, float dt)
 {
@@ -26,11 +26,11 @@ void PID_Init(PID_Para_t* para, float kp, float ki, float kd,
 }
 
 /**
-* @brief   设置目标值，将参考值装在到PID控制算法状态当中
-* @param   state PID控制算法状态结构体，参考值，误差和输出
-* @param   sp    set point 参考值，提供给PID算法，配合feedback计算误差。
-* @retval  void
-*/
+  * @brief  [Control] Set the set point.
+  * @param  state: PID state
+  * @param  sp: set point
+  * @retval None
+  */
 void PID_SetSP(PID_State_t* state, float sp)
 {
     state->SP = sp;
@@ -38,54 +38,49 @@ void PID_SetSP(PID_State_t* state, float sp)
 
 
 /**
- * @brief   PID计算更新，开始控制算法迭代
- * @param   state PID控制算法状态结构体，参考值，误差和输出
- * @param   para  PID控制算法参数结构体，P,I,D 的参数，离散时间与积分上下限
- * @param   FB    通过反馈层或外环传入的feedback反馈值。
- * @retval  void
- */
+  * @brief  [Control] Run one PID step.
+  * @param  state: PID state
+  * @param  para: PID parameters
+  * @param  FB: feedback
+  * @retval None
+  */
 void PID_Update(PID_State_t* state, PID_Para_t* para, float FB)
 {
-    /* 1. 计算当前误差 */
     state->Error = state->SP - FB;
 
-    /* 第一次调用保护：只记录误差，不计算输出 */
+    /* First call: no derivative spike */
     if(state->is_first)
     {
         state->is_first = 0;
-        state->Error_Previous = state->Error;  // 记录当前误差
+        state->Error_Previous = state->Error;
         return;
     }
 
     float Error_Derivative;
 
-    /* 2. 积分累加（梯形积分，对齐标准代码）*/
-    // state->Error_Integral += state->Error * para->DT;  //旧矩形积分
+    /* Trapezoidal integration */
     state->Error_Integral += (state->Error + state->Error_Previous) * para->DT * 0.5f;
 
-    /* 3. 微分计算 */
     Error_Derivative = (state->Error - state->Error_Previous) / para->DT;
 
-    /* 4. 计算输出 */
     state->Output = para->KP * state->Error
                   + para->KI * state->Error_Integral
                   + para->KD * Error_Derivative;
 
-    /* 5. 积分限幅 */
+    /* Integral clamp */
     if(state->Error_Integral > para->Integral_UpperLimit)
         state->Error_Integral = para->Integral_UpperLimit;
     if(state->Error_Integral < para->Integral_LowerLimit)
         state->Error_Integral = para->Integral_LowerLimit;
 
-    /* 6. 更新上次误差 */
     state->Error_Previous = state->Error;
 }
 
 /**
- * @brief   读取PID输出，对外Get接口
- * @param   state PID控制算法状态结构体，参考值，误差和输出
- * @retval  void
- */
+  * @brief  [Control] PID output.
+  * @param  state: PID state
+  * @retval Controller output
+  */
 float PID_GetOutput(PID_State_t* state)
 {
     return state->Output;
@@ -93,10 +88,10 @@ float PID_GetOutput(PID_State_t* state)
 
 
 /**
- * @brief   复位PID状态，清零所有运行状态，不影响已配置的参数。类比CODESYS：FB复位只清VAR，不碰VAR_CONSTANT
- * @param   state PID控制算法状态结构体，参考值，误差和输出
- * @retval  void
- */
+  * @brief  [Control] Reset the state, keep the parameters (like a CODESYS FB reset: VAR only).
+  * @param  state: PID state
+  * @retval None
+  */
 void PID_Reset(PID_State_t* state)
 {
     state->SP             = 0;
@@ -107,6 +102,13 @@ void PID_Reset(PID_State_t* state)
     state->is_first       = 1;
 }
 
+/**
+  * @brief  [Control] Set one PID parameter. ILIM sets +-|value|.
+  * @param  para: PID parameters
+  * @param  field: KP / KI / KD / ILIM
+  * @param  value: new value
+  * @retval 1 = done, 0 = invalid
+  */
 uint8_t PID_SetField(PID_Para_t* para, Control_Field_t field, float value)
 {
     switch(field)

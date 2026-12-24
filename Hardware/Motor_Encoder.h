@@ -4,10 +4,6 @@
 
 void Encoder_Init(void);
 
-// int32_t Encoder_Get_L_Speed(void);
-
-// int32_t Encoder_Get_R_Speed(void);
-
 float   Encoder_Get_L_Speed(void);
 float   Encoder_Get_R_Speed(void);
 

@@ -1,16 +1,17 @@
 """
-平衡车在线调参上位机
+Online tuning tool for the balance car (PC side)
 
-    串口 <──> tuner.py <──UDP──> VOFA+
-               │
-               └─ 调参界面（Kp/Ki/Kd/积分限幅、使能/急停、目标速度）
+    serial <──> tuner.py <──UDP──> VOFA+
+                  │
+                  └─ tuning UI (Kp/Ki/Kd/integral limit, enable/E-stop, target speed)
 
-为什么要经过 Python 中转：一个 COM 口同一时间只能被一个程序打开。
-tuner.py 独占串口，把收到的原始字节原样转发给 VOFA+（UDP），
-VOFA+ 用 JustFloat 协议画波形；VOFA+ 通过 UDP 发来的命令也会转给串口。
+Why relay through Python: a COM port can be opened by only one program at a time.
+tuner.py owns the serial port and forwards the raw bytes to VOFA+ over UDP, where
+VOFA+ plots them with the JustFloat protocol; commands VOFA+ sends over UDP are
+forwarded to the serial port.
 
-依赖：pip install pyserial
-运行：python tuner.py
+Requires: pip install pyserial
+Run:      python tuner.py
 """
 
 import json
@@ -27,13 +28,13 @@ try:
     import serial
     import serial.tools.list_ports
 except ImportError:  # pragma: no cover
-    raise SystemExit("缺少 pyserial，请先运行：pip install pyserial")
+    raise SystemExit("pyserial is missing, run: pip install pyserial")
 
-# ─────────────────────────── 与固件保持一致的定义 ───────────────────────────
+# ─────────────────────────── Definitions that must match the firmware ───────────────────────────
 
 BAUDRATE = 115200
 
-# 通道顺序必须与 Online_Tuning.c 中 Online_Tuning_SendTelemetry() 一致
+# Channel order must match Online_Tuning_SendTelemetry() in Online_Tuning.c
 CHANNELS = [
     "pitch", "pitch_ref", "pitch_dot", "pitch_dot_ref",
     "x_dot", "x_dot_ref", "omega_ref", "wheel_L",
@@ -43,7 +44,7 @@ CHANNELS = [
 FRAME_TAIL = b"\x00\x00\x80\x7f"
 FRAME_LEN = len(CHANNELS) * 4
 
-# (固件环名, 界面显示名)
+# (firmware loop name, UI label)
 LOOPS = [
     ("VEL", "Velocity loop"),
     ("THETA", "Angle loop"),
@@ -53,7 +54,7 @@ LOOPS = [
 ]
 FIELDS = ["KP", "KI", "KD", "ILIM"]
 
-# 默认值 = Control_Init() 里的 PID_Init 参数
+# Defaults = the PID_Init arguments in Control_Init()
 DEFAULT_PARAMS = {
     "VEL":      {"KP": 6.0,  "KI": 3.0,  "KD": 0.0, "ILIM": 0.5},
     "THETA":    {"KP": 4.0,  "KI": 1.0,  "KD": 0.0, "ILIM": 0.2},
@@ -62,7 +63,7 @@ DEFAULT_PARAMS = {
     "TURN":     {"KP": 1.0,  "KI": 0.0,  "KD": 0.0, "ILIM": 2.0},
 }
 
-# Control_Init() 中各环的 PID_Init 变量名与 DT，用于“复制C代码”
+# PID_Init variable name and DT of each loop in Control_Init(), for "Copy C code"
 C_INIT = {
     "VEL":      [("Para_Velocity", 0.005)],
     "THETA":    [("Para_Theta", 0.005)],
@@ -71,18 +72,18 @@ C_INIT = {
     "TURN":     [("Para_Turn", 0.005)],
 }
 
-DEFAULT_WLIM = 25.0  # 目标轮速限幅（rad/s），对应 Control_Arrangement.c 中 Omega_Limit
-DEFAULT_ZERO = 1.1    # 机械零点（°），对应 Control_Arrangement.c 中 Pitch_Zero_Deg
-DEFAULT_ALPHA = 0.99  # 互补滤波系数，对应 ComplementaryFilter.h 中 ARLFA
+DEFAULT_WLIM = 25.0  # Omega_Limit (rad/s)
+DEFAULT_ZERO = 1.1    # Mechanical zero (deg), sent on connect
+DEFAULT_ALPHA = 0.99  # ARLFA
 
 PARAM_FILE = Path(__file__).with_name("tuner_params.json")
-LOG_DIR = Path(__file__).with_name("logs")   # 录制的CSV存这里
+LOG_DIR = Path(__file__).with_name("logs")   # Recorded CSV files go here
 
 
-# ─────────────────────────── JustFloat 帧解析 ───────────────────────────
+# ─────────────────────────── JustFloat frame parsing ───────────────────────────
 
 class JustFloatParser:
-    """从字节流中切出 JustFloat 帧；长度不对的（如开机文本）直接丢弃。"""
+    """Split JustFloat frames out of the byte stream; frames of the wrong length (e.g. boot text) are dropped."""
 
     def __init__(self, frame_len=FRAME_LEN):
         self.frame_len = frame_len
@@ -94,7 +95,7 @@ class JustFloatParser:
         while True:
             idx = self.buf.find(FRAME_TAIL)
             if idx < 0:
-                # 防止一直找不到帧尾时缓冲无限增长
+                # Keep the buffer from growing forever if no frame tail is found
                 if len(self.buf) > 4 * self.frame_len:
                     del self.buf[: -self.frame_len]
                 return frames
@@ -104,10 +105,10 @@ class JustFloatParser:
             del self.buf[: idx + len(FRAME_TAIL)]
 
 
-# ─────────────────────────── 串口 / UDP 桥 ───────────────────────────
+# ─────────────────────────── Serial / UDP bridge ───────────────────────────
 
 class Bridge:
-    """串口读线程：转发给 VOFA+，同时解析最新一帧给界面显示。"""
+    """Serial reader thread: forwards to VOFA+ and parses the latest frame for the UI."""
 
     def __init__(self, log):
         self.log = log
@@ -119,14 +120,14 @@ class Bridge:
         self.lock = threading.Lock()
         self.vofa_addr = None
         self.udp = None
-        self.recording = None    # 录制中时为 list[(时间戳, *通道)]
+        self.recording = None    # While recording: list[(timestamp, *channels)]
         self.port = None
-        self.session = None      # 自动记录文件：连上就开始，所有帧和命令都写进去
+        self.session = None      # Session log: starts on connect, records every frame and command
         self.session_path = None
         self.session_t0 = 0.0
         self.last_flush = 0.0
 
-    # ---- 自动记录 ----
+    # ---- Session log ----
     def _session_open(self):
         LOG_DIR.mkdir(exist_ok=True)
         self.session_path = LOG_DIR / time.strftime("session_%Y%m%d_%H%M%S.csv")
@@ -136,7 +137,7 @@ class Bridge:
         self.log(f"Auto-logging to {self.session_path.name} (nothing to do; keeps logging across reconnects)")
 
     def session_note(self, text):
-        """在记录文件里插一行注释：发送的命令、断线、重连等事件。"""
+        """Insert a comment line in the session log: sent commands, disconnects, reconnects."""
         with self.lock:
             if self.session:
                 self.session.write(f"# {time.time() - self.session_t0:.3f} {text}\n")
@@ -147,7 +148,7 @@ class Bridge:
                 self.session.close()
                 self.session = None
 
-    # ---- 串口 ----
+    # ---- Serial ----
     def open(self, port, vofa_addr, listen_port):
         self.ser = serial.Serial(port, BAUDRATE, timeout=0.05)
         self.port = port
@@ -195,7 +196,7 @@ class Bridge:
         return True
 
     def _reconnect(self):
-        """USB串口掉线后每0.5秒尝试重新打开同一个口，直到成功或用户点了断开。"""
+        """After a USB serial dropout, retry the same port every 0.5 s until it opens or the user disconnects."""
         try:
             if self.ser:
                 self.ser.close()
@@ -243,12 +244,12 @@ class Bridge:
                         ts = f"{t - self.session_t0:.3f},"
                         for f in frames:
                             self.session.write(ts + ",".join(f"{v:.5g}" for v in f) + "\n")
-                        if t - self.last_flush > 0.5:   # 每0.5秒落盘，程序意外退出也不丢数据
+                        if t - self.last_flush > 0.5:   # Flush every 0.5 s
                             self.session.flush()
                             self.last_flush = t
 
     def _udp_loop(self):
-        """VOFA+ 通过 UDP 发来的命令（例如它的命令按钮/滑块）原样转发到串口。"""
+        """Forward commands from VOFA+ over UDP (e.g. its command buttons/sliders) to the serial port as is."""
         while self.running:
             try:
                 data, _ = self.udp.recvfrom(256)
@@ -268,7 +269,7 @@ class Bridge:
             return self.latest, self.frame_count
 
 
-# ─────────────────────────── 界面 ───────────────────────────
+# ─────────────────────────── UI ───────────────────────────
 
 class TunerApp:
     STEPS = ["0.001", "0.01", "0.1", "0.5", "1", "5"]
@@ -279,8 +280,8 @@ class TunerApp:
         self.log_queue = queue.Queue()
         self.bridge = Bridge(self.log)
         self.sent_count = 0
-        self.ok_base = None      # 连接时固件已有的 cmd_ok 基数
-        self.last_ok = 0         # 上一次看到的确认数（用于发现小车重启）
+        self.ok_base = None      # Firmware cmd_ok count at connect time
+        self.last_ok = 0         # Last seen ack count (to detect a car reset)
         self.last_frames = 0
         self.last_fps_time = time.time()
         self.vars = {}           # (loop, field) -> tk.StringVar
@@ -292,11 +293,11 @@ class TunerApp:
         self._build_log()
 
         self.load_params(silent=True)
-        root.bind("<space>", lambda e: self.enable(False))   # 空格 = 急停
+        root.bind("<space>", lambda e: self.enable(False))   # Space = E-stop
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(100, self._tick)
 
-    # ---- 布局 ----
+    # ---- Layout ----
     def _build_connection_bar(self):
         f = ttk.LabelFrame(self.root, text="Connection")
         f.pack(fill="x", padx=8, pady=4)
@@ -413,7 +414,7 @@ class TunerApp:
         self.log_text = tk.Text(self.root, height=8, width=90, state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=8, pady=4)
 
-    # ---- 日志（线程安全）----
+    # ---- Log (thread-safe) ----
     def log(self, msg):
         self.log_queue.put(time.strftime("%H:%M:%S ") + msg)
 
@@ -425,7 +426,7 @@ class TunerApp:
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
 
-    # ---- 连接 ----
+    # ---- Connection ----
     def refresh_ports(self):
         ports = [p.device for p in serial.tools.list_ports.comports()]
         self.port_box["values"] = ports
@@ -451,7 +452,7 @@ class TunerApp:
         self.conn_btn.configure(text="Disconnect")
         self.log(f"Connected to {self.port_var.get()}, forwarding data to VOFA+ UDP {vofa[1]}")
 
-    # ---- 发送 ----
+    # ---- Sending ----
     def _send(self, line):
         if self.bridge.send_line(line):
             self.sent_count += 1
@@ -519,7 +520,7 @@ class TunerApp:
         for sb in self.spinboxes:
             sb.configure(increment=float(self.step_var.get()))
 
-    # ---- 参数文件 ----
+    # ---- Parameter files ----
     def _collect(self):
         p = {loop: {field: self._value(loop, field) for field in FIELDS} for loop, _ in LOOPS}
         p["WLIM"] = float(self.wlim_var.get())
@@ -568,15 +569,15 @@ class TunerApp:
                 lim = abs(v["ILIM"])
                 lines.append(f"    PID_Init(&{var}, {v['KP']:g}f, {v['KI']:g}f, {v['KD']:g}f, "
                              f"{lim:g}f, {-lim:g}f, {dt:g}f);")
-        lines.append(f"    // 轮速限幅：Control_Arrangement.c 中 static float Omega_Limit = {p['WLIM']:g}f;")
-        lines.append(f"    // 机械零点：Control_Arrangement.c 中 static float Pitch_Zero_Deg = {p['ZERO']:g}f;")
-        lines.append(f"    // 滤波系数：ComplementaryFilter.h 中 #define ARLFA {p['ALPHA']:g}f")
+        lines.append(f"    // Wheel speed limit: Control_Arrangement.c, static float Omega_Limit = {p['WLIM']:g}f;")
+        lines.append(f"    // Mechanical zero: Control_Arrangement.c, static float Pitch_Zero_Deg = {p['ZERO']:g}f;")
+        lines.append(f"    // Filter coefficient: ComplementaryFilter.h, #define ARLFA {p['ALPHA']:g}f")
         code = "\n".join(lines)
         self.root.clipboard_clear()
         self.root.clipboard_append(code)
         self.log("C code copied to the clipboard, paste it into Control_Init():\n" + code)
 
-    # ---- 录制 ----
+    # ---- Recording ----
     def toggle_record(self):
         with self.bridge.lock:
             if self.bridge.recording is None:
@@ -603,7 +604,7 @@ class TunerApp:
                 fp.write(f"{r[0] - t0:.3f}," + ",".join(f"{v:.5g}" for v in r[1:]) + "\n")
         self.log(f"Saved {len(rows)} frames (about {len(rows) / 100:.1f} s) to {path}")
 
-    # ---- 定时刷新 ----
+    # ---- Periodic refresh ----
     def _tick(self):
         self._flush_log()
         latest, frames = self.bridge.snapshot()
@@ -611,7 +612,7 @@ class TunerApp:
         if self.bridge.connected and not self.bridge.port_ok:
             self.link_var.set("⚠ Serial port lost, reconnecting automatically... (check the USB cable)")
         elif self.bridge.connected:
-            # USB串口是成批送数据的，窗口太短帧率会跳，按≥1秒统计
+            # USB serial is bursty, average over >= 1 s
             if now - self.last_fps_time >= 1.0:
                 self.fps = (frames - self.last_frames) / (now - self.last_fps_time)
                 self.last_frames, self.last_fps_time = frames, now
@@ -627,7 +628,7 @@ class TunerApp:
                         var.set(f"{d[name]:.3f}")
                 cmd_ok = int(d["cmd_ok"])
                 if self.ok_base is not None and cmd_ok < self.ok_base + (self.last_ok or 0):
-                    # 固件的命令计数变小 = 小车重启过，参数已回到Control_Init()默认值
+                    # cmd_ok went down: the car was reset to its defaults
                     self.log("⚠ Car reboot detected (power loss/reset), firmware parameters are back to defaults; "
                              "re-sending the parameters shown in the panel...")
                     self.ok_base = cmd_ok
@@ -637,7 +638,7 @@ class TunerApp:
                     self.root.after(200, self._tick)
                     return
                 if self.ok_base is None:
-                    # 连上后的第一帧：把界面参数同步给小车，保证两边一致
+                    # First frame: push the UI parameters to the car
                     self.ok_base = cmd_ok
                     self.log("Telemetry received, syncing panel parameters to the car...")
                     self.send_all()
@@ -651,7 +652,7 @@ class TunerApp:
 
     def on_close(self):
         if self.bridge.connected:
-            self.bridge.send_line("EN 0")   # 关窗口前先急停
+            self.bridge.send_line("EN 0")   # E-stop before closing the window
             self.bridge.close()
         self.root.destroy()
 

@@ -5,33 +5,22 @@
 static void report_error(const char *msg);
 void Debugging_USART_SendByte(uint8_t info);
 
-/* ----------------------------------------------------------------
- * 在线调参新增：接收环形缓冲 + DMA发送缓冲
- *
- * 【为什么接收要用中断+环形缓冲】
- *   上位机随时可能发命令，阻塞式Receivebyte()会卡死主循环
- *   中断只负责把字节塞进缓冲（举旗），主循环再慢慢解析（消费）
- *   RX_Head只在中断里写，RX_Tail只在主循环里写 → 单生产者单消费者，无需关中断
- *
- * 【为什么发送要用DMA】
- *   115200波特率下每字节约87us，一帧80字节遥测（19通道）≈7.0ms
- *   用阻塞SendBytes会把1ms的电机环卡住4ms
- *   DMA搬运期间CPU继续跑控制，发送不占用CPU时间
- * ---------------------------------------------------------------- */
+/* RX: ISR fills a ring buffer, main loop parses (single producer/consumer, no lock).
+ * TX: DMA, so an 80-byte frame (~7 ms at 115200) does not block the 1 ms motor loop. */
 
-#define RX_BUF_SIZE   128                   // 必须是2的幂，方便用&取模
+#define RX_BUF_SIZE   128                   // Power of 2
 #define TX_DMA_SIZE   96
 
 static volatile uint8_t  RX_Buf[RX_BUF_SIZE];
-static volatile uint16_t RX_Head = 0;       // 中断写
-static volatile uint16_t RX_Tail = 0;       // 主循环写
+static volatile uint16_t RX_Head = 0;       // ISR only
+static volatile uint16_t RX_Tail = 0;       // Main loop only
 static uint8_t           TX_DMA_Buf[TX_DMA_SIZE];
 
 
 /**
-  * @brief  DMA正在搬运：通道已使能且尚未传输完成
+  * @brief  [Driver] Check whether a DMA transfer is in progress.
   * @param  None
-  * @retval 保证当下通道（通道7已经指向CCR寄存器且成功使能），且标志位已经重置。
+  * @retval 1 = busy, 0 = idle
   */
 static uint8_t DMA_TX_Busy(void)
 {
@@ -40,41 +29,29 @@ static uint8_t DMA_TX_Busy(void)
 
 
 /**
-  * @brief  Debugging 串口初始化，开启外设时钟，配置TX/RX引脚，通信参数。
-  *         新设计：配置DMA相关参数实现非阻塞式传输，搭配中断函数实现环形缓冲
+  * @brief  [Driver] USART2 (PA2 TX, PA3 RX), 115200 8N1, DMA TX, RX interrupt.
   * @param  None
   * @retval None
   */
 void Debugging_USART_Init(void)
 {
-    /* [1] 开启外设时钟
-     * USART2 → APB1总线（低速，最高36MHz）
-     * GPIOA  → APB2总线（高速，PA2/PA3均属于GPIOA）
-     * 时钟不开，外设寄存器写入无效 */
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA,  ENABLE);
 
     GPIO_InitTypeDef GPIO_InitStructure;
 
-    /* [2] PA2配置为复用推挽输出（TX）
-     * 必须先Init TX，再Init RX，不能共用一次Init
-     * 否则RX的配置会覆盖TX的配置 */
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
     GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_2;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
 
-    GPIO_Init(GPIOA, &GPIO_InitStructure);      // TX单独Init一次
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
 
-    /* [3] PA3配置为上拉输入（RX）
-     * 上拉：空闲时保持高电平，与串口空闲状态一致
-     * 不用浮空：浮空在无信号时电平不确定，容易误触发 */
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;
     GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_3;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
 
-    GPIO_Init(GPIOA, &GPIO_InitStructure);      // RX单独Init一次
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
 
-    /* [4] 配置USART2通信参数（115200 8N1） */
     USART_InitTypeDef USART_InitStructure;
     USART_InitStructure.USART_BaudRate            = 115200;
     USART_InitStructure.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
@@ -86,9 +63,7 @@ void Debugging_USART_Init(void)
 
     USART_Init(USART2, &USART_InitStructure);
 
-    /* [5] DMA发送配置（在线调参遥测用）
-     * USART2_TX固定映射到DMA1通道7（参考手册DMA1请求映射表）
-     * 普通模式：每次发送前重新设置长度再使能 */
+    /* USART2_TX is DMA1 channel 7 */
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
     DMA_InitTypeDef DMA_InitStructure;
     DMA_DeInit(DMA1_Channel7);
@@ -109,8 +84,8 @@ void Debugging_USART_Init(void)
     DMA_Init(DMA1_Channel7, &DMA_InitStructure);
     USART_DMACmd(USART2, USART_DMAReq_Tx, ENABLE);
 
-    /* [6] 接收中断配置（抢占优先级3，最低——串口交互实时性要求最低）*/
     USART_ITConfig(USART2, USART_IT_RXNE, ENABLE);
+    // Lowest priority
     NVIC_InitTypeDef NVIC_InitStructure;
     NVIC_InitStructure.NVIC_IRQChannel                   = USART2_IRQn;
     NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
@@ -119,32 +94,17 @@ void Debugging_USART_Init(void)
     
     NVIC_Init(&NVIC_InitStructure);
 
-    /* [7] 使能USART2，硬件开始工作 */
     USART_Cmd(USART2, ENABLE);
 }
 
 /**
- * ================================================================
- * [驱动层] USART2中断：只把收到的字节塞进环形缓冲
- * ================================================================
- *
- * 【ORE溢出的坑】
- *   RXNEIE使能后，ORE（溢出错误）也会触发同一个中断
- *   但USART_GetITStatus(RXNE)此时可能为RESET，不读DR就清不掉ORE
- *   → 中断反复进入，主循环被饿死
- *   所以这里RXNE或ORE任一置位都读一次DR（读SR再读DR即清ORE）
- *
- * 缓冲满时直接丢弃新字节——宁可丢一条命令，也不覆盖正在解析的数据
- * ================================================================
- */
-
- /**
-  * @brief  USART2 ISR：只把收到的字节塞进环形缓冲
+  * @brief  [Driver] USART2 ISR, push the byte into the ring buffer.
   * @param  None
   * @retval None
   */
 void USART2_IRQHandler(void)
 {
+    /* Also read DR on ORE, otherwise ORE never clears and the ISR re-enters forever */
     if(USART_GetFlagStatus(USART2, USART_FLAG_RXNE) == SET ||
        USART_GetFlagStatus(USART2, USART_FLAG_ORE)  == SET)
     {
@@ -159,13 +119,10 @@ void USART2_IRQHandler(void)
 }
 
 /**
- * ================================================================
- * [驱动层] 非阻塞读取一个字节（主循环调用）
- * ================================================================
- * 返回1：读到数据，写入*out
- * 返回0：缓冲为空，立即返回，不等待
- * ================================================================
- */
+  * @brief  [Driver] Non-blocking read of one byte from the ring buffer.
+  * @param  out: received byte
+  * @retval 1 = byte read, 0 = buffer empty
+  */
 uint8_t Debugging_USART_ReadByte(uint8_t *out)
 {
     if(out == NULL || RX_Tail == RX_Head)
@@ -177,15 +134,11 @@ uint8_t Debugging_USART_ReadByte(uint8_t *out)
 }
 
 /**
- * ================================================================
- * [驱动层] DMA非阻塞发送
- * ================================================================
- * 返回1：已启动DMA发送
- * 返回0：上一帧还没发完（或参数非法），本帧丢弃——遥测丢一帧无所谓
- *
- * 数据先拷进TX_DMA_Buf，调用方的局部数组可以立刻释放
- * ================================================================
- */
+  * @brief  [Driver] Non-blocking DMA send. Data is copied, the caller's buffer can be freed.
+  * @param  array: data
+  * @param  size: bytes, at most TX_DMA_SIZE
+  * @retval 1 = started, 0 = busy or invalid args
+  */
 uint8_t Debugging_USART_SendBytes_DMA(const uint8_t *array, uint16_t size)
 {
     if(array == NULL || size == 0 || size > TX_DMA_SIZE)
@@ -193,7 +146,7 @@ uint8_t Debugging_USART_SendBytes_DMA(const uint8_t *array, uint16_t size)
     if(DMA_TX_Busy())
         return 0;
 
-    DMA_Cmd(DMA1_Channel7, DISABLE);        // 改长度前必须先关通道
+    DMA_Cmd(DMA1_Channel7, DISABLE);        // Disable before changing the length
     memcpy(TX_DMA_Buf, array, size);
     DMA_ClearFlag(DMA1_FLAG_TC7);
     DMA_SetCurrDataCounter(DMA1_Channel7, size);
@@ -201,34 +154,38 @@ uint8_t Debugging_USART_SendBytes_DMA(const uint8_t *array, uint16_t size)
     return 1;
 }
 
+/**
+  * @brief  [Driver] Print an error using only SendByte, to avoid recursion.
+  * @param  msg: string
+  * @retval None
+  */
 static void report_error(const char *msg)
 {
-    while (*msg != '\0')       // 遇到字符串结束符停止
+    while (*msg != '\0')
     {
-        Debugging_USART_SendByte(*msg);  // 只依赖最底层函数，避免递归
-        msg++;                 // 指针移到下一个字符
+        Debugging_USART_SendByte(*msg);
+        msg++;
     }
 }
 
 /**
- * ================================================================
- * [驱动层] 发送一个字节（最底层发送函数）
- * ================================================================
- *
- */
+  * @brief  [Driver] Blocking send of one byte.
+  * @param  info: byte
+  * @retval None
+  */
 void Debugging_USART_SendByte(uint8_t info)
 {
-    while(DMA_TX_Busy());   // DMA正在发遥测帧时先等它发完，否则两路数据会在DR里交错
+    while(DMA_TX_Busy());   // Do not interleave with a DMA frame
     while(USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET);
     USART_SendData(USART2, info);
 }
 
 /**
- * ================================================================
- * [驱动层] 发送多个字节
- * ================================================================
- *
- */
+  * @brief  [Driver] Blocking send of a byte array.
+  * @param  array: data
+  * @param  size: bytes
+  * @retval None
+  */
 void Debugging_USART_SendBytes(uint8_t *array, uint16_t size)
 {
     if (array == NULL || size == 0)
@@ -244,11 +201,10 @@ void Debugging_USART_SendBytes(uint8_t *array, uint16_t size)
 }
 
 /**
- * ================================================================
- * [驱动层] 发送字符串
- * ================================================================
- *
- */
+  * @brief  [Driver] Blocking send of a string.
+  * @param  string: null-terminated string
+  * @retval None
+  */
 void Debugging_USART_SendString(const char *string)
 {
     if (string == NULL || strlen(string) == 0)
@@ -261,11 +217,10 @@ void Debugging_USART_SendString(const char *string)
 }
 
 /**
- * ================================================================
- * [驱动层] 接收一个字节（最底层接收函数）
- * ================================================================
- *
- */
+  * @brief  [Driver] Blocking receive of one byte. Unused while the RX interrupt is on.
+  * @param  None
+  * @retval Received byte
+  */
 uint8_t Debugging_USART_Receivebyte(void)
 {
     while (USART_GetFlagStatus(USART2, USART_FLAG_RXNE) == RESET);
@@ -273,11 +228,11 @@ uint8_t Debugging_USART_Receivebyte(void)
 }
 
 /**
- * ================================================================
- * [驱动层] 接收多个字节
- * ================================================================
- *
- */
+  * @brief  [Driver] Blocking receive of a byte array.
+  * @param  array: output
+  * @param  size: bytes
+  * @retval None
+  */
 void Debugging_USART_Receivebytes(uint8_t *array, uint16_t size)
 {
     if (array == NULL || size == 0)

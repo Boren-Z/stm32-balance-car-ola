@@ -8,14 +8,14 @@ typedef struct
     float KI;
     float KD;
     float DT;
-    float Integral_UpperLimit;  // 积分限幅
+    float Integral_UpperLimit;  // Integral limits
     float Integral_LowerLimit;
 } PID_Para_t;
 
 typedef struct 
 {
-    // VAR：运行状态，每个周期更新
-    float SP;             // VAR_INPUT：由外环通过PID_SetSP()写入
+    // VAR
+    float SP;             // VAR_INPUT, via PID_SetSP()
 
     float Error_Previous;
     float Error_Integral;
@@ -23,7 +23,7 @@ typedef struct
     
     float Output;
 
-    uint8_t is_first;  // 第一次调用标志
+    uint8_t is_first;
 } PID_State_t;
 
 typedef enum
@@ -31,7 +31,7 @@ typedef enum
     PARA_KP,
     PARA_KI,
     PARA_KD,
-    PARA_ILIM,          // 积分限幅
+    PARA_ILIM,          // Integral limit (+-value)
 } Control_Field_t;
 
 

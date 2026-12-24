@@ -4,7 +4,7 @@
 #include "SYSTEM_TIM.h"
 #include <math.h>
 
-#define THETA_REF_LIMIT     (10.0f * 3.1415926f / 180.0f)   // 速度环的目标倾角限幅（rad）
+#define THETA_REF_LIMIT     (10.0f * 3.1415926f / 180.0f)   // rad
 
 static PID_Para_t  Para_Velocity;
 static PID_State_t State_Velocity;
@@ -15,68 +15,68 @@ static PID_State_t State_Theta;
 static PID_Para_t  Para_ThetaDot;
 static PID_State_t State_ThetaDot;
 
+/**
+  * @brief  [Control] Initialize the velocity, pitch and pitch-rate loops.
+  * @param  None
+  * @retval None
+  */
 void Control_Cascade_Init(void)
 {
-    // 速度环（最外环，5ms）
     PID_Init(&Para_Velocity,    6.0f,  3.0f,  0.0f, 0.5f,   -0.5f,   0.005f);
 
-    // 角度环（中环，5ms）
     PID_Init(&Para_Theta,       4.0f,  1.0f,  0.0f, 0.2f,   -0.2f,   0.005f);
 
-    // 角速度环（最内环，5ms）
     PID_Init(&Para_ThetaDot,    20.0f, 0.0f,  0.0f, 125.7f, -125.7f, 0.005f);
 }
 
+/**
+  * @brief  [Control] Cascade PID step: velocity -> pitch -> pitch rate.
+  * @param  theta: pitch (rad)
+  * @param  theta_dot: pitch rate (rad/s)
+  * @param  x_dot: centre-of-mass speed (m/s)
+  * @retval Target linear acceleration (m/s^2)
+  */
 float Control_Cascade_Update(float theta, float theta_dot, float x_dot)
 {
     static const float g  = 9.8f;
-    static const float lp = 0.062f;
+    static const float lp = 0.062f;     // m
 
-    /**
-     * @note 第1步：最外速度环（5ms执行一次）
-     */
+    // Velocity loop to target pitch
     static uint32_t Last_Velocity_Tick = 0;
     uint32_t now = System_GetTick();
-    if(now - Last_Velocity_Tick >= 5)   // Update本身每5ms调用一次
+    if(now - Last_Velocity_Tick >= 5)
     {
         Last_Velocity_Tick = now;
 
         PID_Update(&State_Velocity, &Para_Velocity, x_dot);
 
-        // PID输出参考线加速度，配合g和反三角函数计算出参考角度
         float theta_ref = atanf(PID_GetOutput(&State_Velocity) / g);
 
-        // 溜车积分就把目标倾角推到根本做不到的角度，最后摔倒
+        // Stops wind-up from demanding an unreachable pitch
         if(theta_ref >  THETA_REF_LIMIT) theta_ref =  THETA_REF_LIMIT;
         if(theta_ref < -THETA_REF_LIMIT) theta_ref = -THETA_REF_LIMIT;
 
-        // 参考角度作为新的目标值，传入到角度环的状态当中
         PID_SetSP(&State_Theta, theta_ref);
     }
 
-    /**
-     * @note 第2步：角度环（5ms），输出参考角速度传入到角速度环当中。
-     */
+    // Pitch loop to target pitch rate
     PID_Update(&State_Theta, &Para_Theta, theta);
     float theta_dot_ref = PID_GetOutput(&State_Theta);
     PID_SetSP(&State_ThetaDot, theta_dot_ref);
 
-    /**
-     * @note 第3步：角速度环（5ms），输出参考角加速度。
-     */
+    // Pitch-rate loop to target pitch acceleration
     PID_Update(&State_ThetaDot, &Para_ThetaDot, theta_dot);
     float theta_dot_dot_ref = PID_GetOutput(&State_ThetaDot);
 
-    /**
-     * @note 第4步：在第四步最外速度环中，线加速度，配合g和反三角函数计算出参考角度，
-     *              现在通过逆解算，将关于角度的量回归到线相关。
-     *              通过角加速度，反求得到参考线加速度
-     * @note 倒立摆运动方程：x_dot_dot = (g×sin(theta) - theta_dot_dot×lp) / cos(theta)
-     * @note 线加速度积分得轮速：omega_ref += (1/rw) × x_dot_dot × dt
-     */
+    // Inverted pendulum: x_dot_dot = (g*sin(theta) - theta_dot_dot*lp) / cos(theta)
     return (g * sinf(theta) - theta_dot_dot_ref * lp) / cosf(theta);
 }
 
+/**
+  * @brief  [Control] Reset the three loop states.
+  * @param  None
+  * @retval None
+  */
 void Control_Cascade_Reset(void)
 {
     PID_Reset(&State_Velocity);
@@ -84,6 +84,11 @@ void Control_Cascade_Reset(void)
     PID_Reset(&State_ThetaDot);
 }
 
+/**
+  * @brief  [Control] Target linear speed.
+  * @param  speed: m/s
+  * @retval None
+  */
 void Control_Cascade_SetSpeed(float speed)
 {
     PID_SetSP(&State_Velocity, speed);
@@ -98,6 +103,13 @@ void Control_Cascade_SetSpeed(float speed)
 
 
 
+/**
+  * @brief  [Control] Change a cascade PID parameter.
+  * @param  loop: target loop
+  * @param  field: KP / KI / KD / ILIM
+  * @param  value: new value
+  * @retval 1 = done, 0 = invalid
+  */
 uint8_t Control_Cascade_SetPara(Cascade_Loop_t loop, Control_Field_t field, float value)
 {
     switch(loop)
@@ -109,6 +121,11 @@ uint8_t Control_Cascade_SetPara(Cascade_Loop_t loop, Control_Field_t field, floa
     }
 }
 
+/**
+  * @brief  [Control] Set points of the three loops for telemetry.
+  * @param  out: output
+  * @retval None
+  */
 void Control_Cascade_GetDebug(Cascade_Debug_t* out)
 {
     if(out == 0) return;

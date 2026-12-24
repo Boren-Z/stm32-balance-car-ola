@@ -13,7 +13,7 @@ void Control_SetMoveSpeed(float speed);
 
 void Control_Reset(void);
 
-/*在线调参接口*/
+/* Online tuning interface */
 typedef enum
 {
     LOOP_VELOCITY,      
@@ -31,7 +31,7 @@ typedef struct
     float x_dot;            
     float x_dot_ref;        
     float omega_ref;        
-    uint8_t enabled;        // 电机是否使能
+    uint8_t enabled;        // 0 off, 1 running, 2 armed
     float x;
     float v;
     float acc_ref;

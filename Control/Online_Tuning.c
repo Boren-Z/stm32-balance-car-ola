@@ -8,38 +8,19 @@
 #include <string.h>
 #include <stdlib.h>
 
-/**
- * ================================================================
- * 【定位】调试基础设施 - 在线调参 + 遥测
- * ================================================================
+/* Online tuning and telemetry, through the Control layer's Set/Get interfaces only.
  *
- * 和debugging_USART一样是"脚手架"，不属于五层塔的业务逻辑
- * 通过Control层的Set/Get接口改参数、读中间量，不直接碰PID实例
+ * Commands (ASCII, one per line, upper case):
+ *   SET <VEL|THETA|THETADOT|MOTOR|TURN> <KP|KI|KD|ILIM> <value>
+ *   EN 1 / EN 0      enable / E-stop
+ *   SPD 0.2          target speed (m/s)
+ *   WLIM 15          wheel speed limit (rad/s)
+ *   ALPHA 0.99       complementary filter coefficient
+ *   ZERO 3.5         mechanical zero (deg)
+ *   MODE 0 / MODE 1  cascade PID / LQR
+ * No text replies (would break JustFloat); cmd_ok in telemetry is the ack.
  *
- * 数据流：
- *   上位机 --文本命令--> USART2中断 → 环形缓冲 → Online_Tuning_Poll()解析
- *                                                   → Control_SetPara()
- *   上位机 <--JustFloat-- DMA ← Online_Tuning_SendTelemetry()
- *
- * 【命令格式】（ASCII，一行一条，'\n'或'\r'结尾，大写）
- *   SET <环> <字段> <数值>
- *       环：  VEL  THETA  THETADOT  MOTOR  TURN
- *       字段：KP   KI     KD        ILIM（积分限幅±值）
- *       例：  SET THETA KP 8.5
- *   EN 1 / EN 0      上位机使能 / 急停电机
- *   SPD 0.2          目标线速度（m/s）
- *   WLIM 15          目标轮速限幅（rad/s，1~40）
- *   ALPHA 0.99       互补滤波系数（0.9~0.999）
- *   ZERO 3.5         机械零点（°，-15~15）：车平衡时的倾角读数
- *   MODE 0 / MODE 1  控制律：0串级PID 1LQR（只能在关闭/待命时切换）
- *
- *   固件不回文本（会打乱JustFloat二进制流），
- *   成功执行的命令数放在遥测最后一个通道里，上位机据此确认
- *
- * 【遥测格式：VOFA+ JustFloat】
- *   N个小端float + 帧尾 00 00 80 7F
- *   Cortex-M3本身是小端，float直接memcpy即可
- * ================================================================
+ * Telemetry: VOFA+ JustFloat, little-endian floats + tail 00 00 80 7F.
  */
 
 #define LINE_MAX   48
@@ -47,12 +28,18 @@
 static char     Line_Buf[LINE_MAX];
 static uint8_t  Line_Len      = 0;
 static uint8_t  Line_Overflow = 0;
-static uint32_t Cmd_OK_Count  = 0;   // 成功执行的命令数，通过遥测回传
+static uint32_t Cmd_OK_Count  = 0;
 
 static const char* const Loop_Names[]  = {"VEL", "THETA", "THETADOT", "MOTOR", "TURN"};
 static const char* const Field_Names[] = {"KP", "KI", "KD", "ILIM"};
 
-/* 在名字表里查找token，找到返回下标，找不到返回-1 */
+/**
+  * @brief  [Debug] Look up a token in a name table.
+  * @param  table: names
+  * @param  count: table size
+  * @param  token: string to find
+  * @retval Index, or -1 if not found
+  */
 static int Find_Name(const char* const* table, int count, const char* token)
 {
     for(int i = 0; i < count; i++)
@@ -62,7 +49,11 @@ static int Find_Name(const char* const* table, int count, const char* token)
     return -1;
 }
 
-/* 解析并执行一行命令，成功返回1 */
+/**
+  * @brief  [Debug] Parse and execute one command line.
+  * @param  line: command line
+  * @retval 1 = success, 0 = invalid
+  */
 static uint8_t Execute_Line(char* line)
 {
     char* cmd = strtok(line, " ");
@@ -123,11 +114,10 @@ static uint8_t Execute_Line(char* line)
 }
 
 /**
- * ================================================================
- * 从环形缓冲取字节，拼成一行后执行
- * 超长行整行丢弃（Line_Overflow），直到遇到下一个行尾再恢复
- * ================================================================
- */
+  * @brief  [Debug] Assemble lines from the RX buffer and execute them. Over-long lines are dropped.
+  * @param  None
+  * @retval None
+  */
 void Online_Tuning_Poll(void)
 {
     uint8_t ch;
@@ -155,22 +145,15 @@ void Online_Tuning_Poll(void)
 }
 
 /**
- * ================================================================
- * 发送一帧遥测，通道顺序必须与上位机tuner.py的CHANNELS一致：
- *   0 pitch       实际倾角(°)       1 pitch_ref     目标倾角(°)
- *   2 pitch_dot   实际角速度(rad/s) 3 pitch_dot_ref 目标角速度(rad/s)
- *   4 x_dot       线速度(m/s)       5 x_dot_ref     目标线速度(m/s)
- *   6 omega_ref   目标轮速(rad/s)   7 wheel_L       左轮速
- *   8 wheel_R     右轮速            9 vbat          电池电压(V)
- *  10 cmd_ok      已执行命令数     11 enabled       电机使能（0关 1运行 2待命）
- *  12 yaw_dot     偏航角速度(rad/s)，诊断转向环/自转用
- *  13 x           LQR位置(m)        14 v             轮轴速度(m/s)
- *  15 acc_ref     目标线加速度(m/s²)，两种控制律的输出
- *  16 mode        控制律（0串级PID 1LQR）
- *  17 yaw         航向角(rad)，陀螺积分，启动时清零
- *  18 omega_diff  左右轮差速(rad/s)，转向控制的输出
- * ================================================================
- */
+  * @brief  [Debug] Send one telemetry frame. Channel order:
+  *          0 pitch      1 pitch_ref      2 pitch_dot  3 pitch_dot_ref
+  *          4 x_dot      5 x_dot_ref      6 omega_ref  7 wheel_L
+  *          8 wheel_R    9 vbat          10 cmd_ok    11 enabled
+  *         12 yaw_dot   13 x             14 v         15 acc_ref
+  *         16 mode      17 yaw           18 omega_diff
+  * @param  None
+  * @retval None
+  */
 void Online_Tuning_SendTelemetry(void)
 {
     IMU_Feedback_t  imu;
@@ -206,7 +189,7 @@ void Online_Tuning_SendTelemetry(void)
 
     uint8_t frame[TUNING_CHANNEL_NUM * 4 + 4];
     memcpy(frame, ch, TUNING_CHANNEL_NUM * 4);
-    frame[TUNING_CHANNEL_NUM * 4 + 0] = 0x00;     // JustFloat帧尾
+    frame[TUNING_CHANNEL_NUM * 4 + 0] = 0x00;
     frame[TUNING_CHANNEL_NUM * 4 + 1] = 0x00;
     frame[TUNING_CHANNEL_NUM * 4 + 2] = 0x80;
     frame[TUNING_CHANNEL_NUM * 4 + 3] = 0x7F;

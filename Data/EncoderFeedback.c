@@ -1,26 +1,31 @@
 #include "EncoderFeedback.h"
 
 /* ============================================================
- * VAR_INPUT（通过Encoder_Get_L/R_Speed()内部读取）：
- *   脉冲增量（int32_t）→ 每5ms内编码器计数变化量
+ * VAR_INPUT:
+ *   Encoder_Get_L/R_Speed()   rad/s
  *
- * VAR_OUTPUT（通过GetSpeed()对外暴露）：
- *   Speed_Output.Left_Speed  → 左轮轮速，单位rad/s
- *   Speed_Output.Right_Speed → 右轮轮速，单位rad/s
- *
- * VAR（内部状态）：
- *   Speed_Output → 最新换算结果缓存
- * ============================================================ 
- * */
+ * VAR_OUTPUT:
+ *   Speed_Output.Left_Speed / Right_Speed   rad/s
+ * ============================================================ */
 
 static SpeedFeedback Speed_Output;
 
+/**
+  * @brief  [Feedback] Sample both wheel speeds, every 5 ms.
+  * @param  None
+  * @retval None
+  */
 void EncoderFeedback_Update(void)
 {
     Speed_Output.Left_Speed  = (float)Encoder_Get_L_Speed();
     Speed_Output.Right_Speed = (float)Encoder_Get_R_Speed();
 }
 
+/**
+  * @brief  [Feedback] Latest wheel speeds.
+  * @param  Outputs: output
+  * @retval None
+  */
 void EncoderFeedback_GetSpeed(SpeedFeedback* Outputs)
 {
     *Outputs = Speed_Output;

@@ -13,6 +13,11 @@
 #include "Control_Motor.h"
 
 
+/**
+  * @brief  [Scheduler] Battery level on the LEDs every 10 ms, blink below 6.5 V.
+  * @param  None
+  * @retval None
+  */
 static void Task_Battery(void)
 {
     static uint32_t last_battery = 0; 
@@ -40,6 +45,11 @@ static void Task_Battery(void)
     }
 }
 
+/**
+  * @brief  [Scheduler] IMU filter and wheel speeds every 5 ms.
+  * @param  None
+  * @retval None
+  */
 static void Task_IMU(void)
 {
     static uint32_t last_imu = 0;
@@ -52,6 +62,11 @@ static void Task_IMU(void)
     }
 }
 
+/**
+  * @brief  [Scheduler] Balance control every 5 ms.
+  * @param  None
+  * @retval None
+  */
 static void Task_Control(void)
 {
     static uint32_t last_control = 0;
@@ -63,12 +78,15 @@ static void Task_Control(void)
     }
 }
 
+/**
+  * @brief  [Scheduler] Command parsing every pass, telemetry every 10 ms.
+  * @param  None
+  * @retval None
+  */
 static void Task_Debug(void)
 {
-    // 命令解析：每次主循环都扫一遍接收缓冲（非阻塞）
     Online_Tuning_Poll();
 
-    // 遥测：10ms一帧（100Hz），76+4字节在115200下约7.0ms，DMA发送不占CPU
     static uint32_t last_telemetry = 0;
     uint32_t now = System_GetTick();
     if(now - last_telemetry >= 10)
@@ -78,6 +96,11 @@ static void Task_Debug(void)
     }
 }
 
+/**
+  * @brief  [Scheduler] Motor speed loop every 1 ms.
+  * @param  None
+  * @retval None
+  */
 static void Task_Motor(void)
 {
     static uint32_t last_motor = 0;
@@ -91,6 +114,11 @@ static void Task_Motor(void)
 
 
 
+/**
+  * @brief  [Scheduler] Run every task once; called from the main loop.
+  * @param  None
+  * @retval None
+  */
 void Task_Manager_Run(void)
 {
     Task_Motor();

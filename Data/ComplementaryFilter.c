@@ -4,25 +4,25 @@
 #include <math.h>
 
 
-#define CALIB_SAMPLES       200 
-#define CALIB_FALLBACK      600  
-#define STILL_BAND_LSB      (int16_t)(3.0f / GYRO_SENSITIVITY) 
+#define CALIB_SAMPLES       200     // 1 s still window
+#define CALIB_FALLBACK      600     // 3 s boot fallback
+#define STILL_BAND_LSB      (int16_t)(3.0f / GYRO_SENSITIVITY)   // 3 deg/s peak-to-peak
 
 /* ============================================================
- * VAR_INPUT：
- *   Raw_Data.GyroX
- *   Raw_Data.AccY
- *   Raw_Data.AccZ
+ * VAR_INPUT:
+ *   Raw_Data.GyroX / GyroZ / AccY / AccZ
  *
- * VAR_OUTPUT ：
- *   Pitch           → 当前俯仰角，正值=前倾，负值=后仰
+ * VAR_OUTPUT:
+ *   Output.Pitch     deg, positive = forward
+ *   Output.PitchDot  rad/s
+ *   Output.YawDot    rad/s
  *
- * VAR：
- *   Raw_Data
- *   pitch_prev
+ * VAR:
+ *   Gyro_OffsetX / Z  Gyro bias
+ *   Win_* / Boot_*    Bias estimation
  * ============================================================ */
 
-static MPU6050_Info Raw_Data;   // VAR：内部数据缓存，不暴露给上层
+static MPU6050_Info Raw_Data;
 
 static IMU_Feedback_t Output;
 static uint8_t  Calibrated     = 0;
@@ -38,6 +38,11 @@ static int16_t  Gyro_OffsetX = 0;
 static int16_t  Gyro_OffsetZ = 0;
 
 
+/**
+  * @brief  [Feedback] Pitch from the accelerometer.
+  * @param  None
+  * @retval Pitch (deg)
+  */
 static float Filter_ACCL(void)
 {
     float accY = Raw_Data.AccY * ACCEL_SENSITIVITY;
@@ -45,6 +50,11 @@ static float Filter_ACCL(void)
     return atan2f(accY, accZ) * (180.0f / 3.1415926f);
 }
 
+/**
+  * @brief  [Feedback] Pitch after one gyro integration step.
+  * @param  None
+  * @retval Pitch (deg)
+  */
 static float Filter_Gyro(void)
 {
     float gyroX = Raw_Data.GyroX * GYRO_SENSITIVITY;
@@ -54,6 +64,11 @@ static float Filter_Gyro(void)
 
 static float Alpha = ARLFA;
 
+/**
+  * @brief  [Feedback] Set the filter coefficient.
+  * @param  alpha: 0.9..0.999
+  * @retval 1 = done, 0 = out of range
+  */
 uint8_t ComplementaryFilter_SetAlpha(float alpha)
 {
     if(alpha < 0.9f || alpha > 0.999f) return 0;
@@ -61,11 +76,21 @@ uint8_t ComplementaryFilter_SetAlpha(float alpha)
     return 1;
 }
 
+/**
+  * @brief  [Feedback] Complementary filter step.
+  * @param  None
+  * @retval Pitch (deg)
+  */
 static float Filter_Update(void)
 {
     return Alpha * Filter_Gyro() + (1 - Alpha) * Filter_ACCL();
 }
 
+/**
+  * @brief  [Feedback] Clear the outputs.
+  * @param  None
+  * @retval None
+  */
 void ComplementaryFilter_Init(void)
 {
     Output.Pitch = 0;
@@ -74,12 +99,21 @@ void ComplementaryFilter_Init(void)
 }
 
 
-/* Control层每周期调用：电机关闭时允许后台刷新零偏，平衡中禁止 */
+/**
+  * @brief  [Feedback] Allow background bias refresh (motors off only).
+  * @param  allowed: 1 = allow
+  * @retval None
+  */
 void ComplementaryFilter_SetRecalibAllowed(uint8_t allowed)
 {
     Recalib_Allowed = allowed;
 }
 
+/**
+  * @brief  [Feedback] Restart the still window.
+  * @param  None
+  * @retval None
+  */
 static void Win_Reset(void)
 {
     Win_Count = 0;
@@ -87,7 +121,12 @@ static void Win_Reset(void)
     Win_SumZ  = 0;
 }
 
-/* 一个原始样本，窗口满且静止时返回1（零偏已更新） */
+/**
+  * @brief  [Feedback] Feed one sample into the still window.
+  * @param  gx: raw gyro X
+  * @param  gz: raw gyro Z
+  * @retval 1 = bias updated, 0 = not yet
+  */
 static uint8_t Win_Feed(int16_t gx, int16_t gz)
 {
     if(Win_Count == 0) { Win_MinX = gx; Win_MaxX = gx; Win_MinZ = gz; Win_MaxZ = gz; Win_StartAcc = Filter_ACCL(); }
@@ -95,20 +134,17 @@ static uint8_t Win_Feed(int16_t gx, int16_t gz)
     if(gx > Win_MaxX) Win_MaxX = gx;
     if(gz < Win_MinZ) Win_MinZ = gz;
     if(gz > Win_MaxZ) Win_MaxZ = gz;
-    // 【曾犯的错误】最初只检查X（俯仰）是否静止，没检查Z（偏航）：
-    //   待命或关电机时手拿着车水平转个方向，X不动，Z的转动速度被当成零偏记下，
-    //   转向环随后一直"纠正"这个假的偏航角速度 → 车一边平衡一边自转
+    // Check Z too, or turning the car by hand becomes yaw bias and it spins
     if(Win_MaxX - Win_MinX > STILL_BAND_LSB || Win_MaxZ - Win_MinZ > STILL_BAND_LSB)
     {
-        Win_Reset();            // 在动，重新开始
+        Win_Reset();
         return 0;
     }
     Win_SumX += gx;
     Win_SumZ += gz;
     if(++Win_Count < CALIB_SAMPLES) return 0;
 
-    // 峰峰值只能排除抖动，排除不了"匀速慢慢扶正"（例如1°/s持续1秒）：
-    // 再用加速度计确认整个窗口内倾角基本没变，否则这个匀速会被当成零偏
+    // Reject slow steady rotation that peak-to-peak cannot see
     float acc_change = Filter_ACCL() - Win_StartAcc;
     if(acc_change > 1.0f || acc_change < -1.0f)
     {
@@ -121,6 +157,11 @@ static uint8_t Win_Feed(int16_t gx, int16_t gz)
     return 1;
 }
 
+/**
+  * @brief  [Feedback] Filter step, every 5 ms. Accelerometer only until calibrated.
+  * @param  None
+  * @retval None
+  */
 void ComplementaryFilter_Update(void)
 {
     MPU6050_GetData(&Raw_Data);
@@ -152,7 +193,7 @@ void ComplementaryFilter_Update(void)
     else
         Win_Reset();
 
-    Raw_Data.GyroX -= Gyro_OffsetX;     // 后面的Filter_Gyro()直接用去零偏后的值
+    Raw_Data.GyroX -= Gyro_OffsetX;
     Raw_Data.GyroZ -= Gyro_OffsetZ;
     Output.Pitch    = Filter_Update();
     Output.PitchDot = Raw_Data.GyroX * GYRO_SENSITIVITY * (3.1415926f / 180.0f);
@@ -160,10 +201,10 @@ void ComplementaryFilter_Update(void)
 }
 
 /**
- * ================================================================
- * [反馈层] 获取当前俯仰角（对外Get接口）
- * ================================================================
- */
+  * @brief  [Feedback] Latest IMU feedback.
+  * @param  output: output
+  * @retval None
+  */
 void ComplementaryFilter_GetFeedBack(IMU_Feedback_t* output)
 {
     *output = Output;

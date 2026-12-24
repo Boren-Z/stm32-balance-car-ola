@@ -5,17 +5,17 @@
 #include "I2C_MPU6050.h"
 
 
-#define GYRO_SENSITIVITY    (2000.0f / 32768.0f)    
-#define ACCEL_SENSITIVITY   (2.0f   / 32768.0f)     
-#define ARLFA               0.99f                   // Filter factor
-#define COMPLEMENTARY_DT    0.005f                  // Time step
+#define GYRO_SENSITIVITY    (2000.0f / 32768.0f)    // deg/s per LSB
+#define ACCEL_SENSITIVITY   (2.0f   / 32768.0f)     // g per LSB
+#define ARLFA               0.99f                   // Gyro weight
+#define COMPLEMENTARY_DT    0.005f                  // s
 
 typedef struct
 {
-    float Pitch;     // pitch
+    float Pitch;     // deg
     float PitchDot;  // rad/s
 
-    float YawDot; 
+    float YawDot;    // rad/s
 } IMU_Feedback_t;
 
 
