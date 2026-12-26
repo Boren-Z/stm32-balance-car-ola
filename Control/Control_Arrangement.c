@@ -1,21 +1,3 @@
-/**
- * @file    Control_Arrangement.c
- * @author  Boren Zheng
- * @brief   Start/stop, safety, state estimation, PID/LQR selection and turn loop.
- *
- * VAR_INPUT:
- *   Speed_FB.Left_Speed / Right_Speed   EncoderFeedback (rad/s)
- *   Imu_FB.Pitch / PitchDot / YawDot    ComplementaryFilter (deg, rad/s, rad/s)
- *   PA11                                Start/stop button
- *
- * VAR:
- *   Para/State_LQR_Pitch                Balance LQR
- *   Para/State_Turn                     Turn PID
- *   x, yaw, omega_ref                   Integrated states
- *
- * VAR_OUTPUT:
- *   Target wheel speeds via Control_Motor_SetRef()
- */
 
 #include "stm32f10x.h"
 #include "Control_Arrangement.h"
@@ -33,6 +15,21 @@
 #define START_MAX_RATE      0.15f   // rad/s, max pitch rate to start
 #define START_HOLD_CYCLES   20      // 5 ms cycles
 #define START_MAX_WHEEL     1.0f    
+
+/**
+ * VAR_INPUT:
+ *   Speed_FB.Left_Speed / Right_Speed   EncoderFeedback (rad/s)
+ *   Imu_FB.Pitch / PitchDot / YawDot    ComplementaryFilter (deg, rad/s, rad/s)
+ *   PA11                                Start/stop button
+ *
+ * VAR:
+ *   Para/State_LQR_Pitch                Balance LQR
+ *   Para/State_Turn                     Turn PID
+ *   x, yaw, omega_ref                   Integrated states
+ *
+ * VAR_OUTPUT:
+ *   Target wheel speeds via Control_Motor_SetRef()
+ */
 
 static PID_Para_t  Para_Turn;   
 static PID_State_t State_Turn;  

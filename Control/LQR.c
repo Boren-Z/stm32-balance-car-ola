@@ -6,7 +6,7 @@
   * @brief  [Control] Load the output limit and gains.
   * @param  para: LQR parameters
   * @param  u_limit: output limit (m/s^2)
-  * @param  K1..K4: gains for [x, v, theta, theta_dot]
+  * @param  K1 to K4: gains for [x, v, theta, theta_dot]
   * @retval None
   */
 void LQR_Init(LQR_Para_t* para, float u_limit, float K1, float K2, float K3, float K4)
