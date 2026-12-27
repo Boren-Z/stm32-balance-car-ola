@@ -52,7 +52,7 @@ float Control_Cascade_Update(float theta, float theta_dot, float x_dot)
 
         float theta_ref = atanf(PID_GetOutput(&State_Velocity) / g);
 
-        // Stops wind-up from demanding an unreachable pitch
+        // Pitfall: wind-up pushed the target pitch out of reach and the car fell
         if(theta_ref >  THETA_REF_LIMIT) theta_ref =  THETA_REF_LIMIT;
         if(theta_ref < -THETA_REF_LIMIT) theta_ref = -THETA_REF_LIMIT;
 

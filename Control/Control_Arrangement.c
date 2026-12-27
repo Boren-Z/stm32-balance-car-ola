@@ -130,6 +130,7 @@ void Control_Update(void)
     // Armed: wait until held upright and still
     if(Start_Pending)
     {
+        // Pitfall: starting while being pushed made the velocity loop jerk, so wheels must be still
         if(fabsf(Imu_FB.Pitch - Pitch_Zero_Deg) < START_WINDOW_DEG &&
            fabsf(Imu_FB.PitchDot) < START_MAX_RATE &&
            fabsf(0.5f * (Speed_FB.Left_Speed + Speed_FB.Right_Speed)) < START_MAX_WHEEL)

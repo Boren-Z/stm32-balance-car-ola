@@ -6,7 +6,8 @@ static void report_error(const char *msg);
 void Debugging_USART_SendByte(uint8_t info);
 
 /* RX: ISR fills a ring buffer, main loop parses (single producer/consumer, no lock).
- * TX: DMA, so an 80-byte frame (~7 ms at 115200) does not block the 1 ms motor loop. */
+ * TX: DMA.
+ * Pitfall: a blocking send of an 80-byte frame (~7 ms) stalled the 1 ms motor loop. */
 
 #define RX_BUF_SIZE   128                   // Power of 2
 #define TX_DMA_SIZE   96
@@ -104,7 +105,7 @@ void Debugging_USART_Init(void)
   */
 void USART2_IRQHandler(void)
 {
-    /* Also read DR on ORE, otherwise ORE never clears and the ISR re-enters forever */
+    /* Pitfall: ORE without a DR read never clears, the ISR re-entered forever */
     if(USART_GetFlagStatus(USART2, USART_FLAG_RXNE) == SET ||
        USART_GetFlagStatus(USART2, USART_FLAG_ORE)  == SET)
     {

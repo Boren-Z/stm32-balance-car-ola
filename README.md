@@ -108,6 +108,34 @@ Beyond the three motion loops (velocity → angle → angular velocity), a 4th i
 
 ---
 
+## Pitfalls & Lessons
+
+Problems hit during development. Each one is marked with a `Pitfall:` comment at the code that fixes it (`grep -rn Pitfall`).
+
+**ADC readings were off.** The ADC clock was never configured, and the reset default PCLK2/2 = 36 MHz is far above the 14 MHz limit. Fixed with PCLK2/6 = 12 MHz.
+
+**Battery voltage read low.** The ~2 kΩ divider cannot charge the sampling capacitor within a short sample time. Fixed by sampling for 239.5 cycles; with one sample every 10 ms this costs nothing.
+
+**Battery LEDs flickered at level boundaries.** Ripple from the motor current moved the reading across the thresholds. Fixed with a first-order low-pass (τ ≈ 0.2 s).
+
+**MPU6050 register reads failed.** The first version left out the repeated START needed to switch from write to read.
+
+**Main loop froze after UART traffic.** An overrun (ORE) raises the RX interrupt even when RXNE is clear. Without a DR read ORE never clears, so the ISR re-entered forever. The ISR now reads DR on RXNE or ORE.
+
+**Telemetry stalled the motor loop.** A blocking send of one 80-byte frame takes ~7 ms at 115200 baud, longer than the 1 ms motor loop. Telemetry is now sent by DMA.
+
+**Current spikes in the motors.** Without CCR preload, a new duty took effect mid-period and truncated or stretched a pulse. Fixed by enabling OC preload.
+
+**The car slowly spun while balancing.** Gyro bias calibration only checked that the X axis was still. Turning the car by hand while it was off stored the Z rotation as yaw bias, and the turn loop then "corrected" a fake yaw rate. Now both axes must be still.
+
+**Bias absorbed a slow rotation.** Standing the car up slowly (e.g. 1 °/s for 1 s) passes a peak-to-peak stillness check. The accelerometer now confirms the tilt did not change over the window.
+
+**The car fell after rolling.** Integral wind-up in the velocity loop pushed the target pitch to an angle the car could not reach. The target pitch is now limited to ±10°.
+
+**Hard jerk at start.** Starting while the car was being pushed made the velocity loop pull hard on the first cycle. The car now arms first and starts only once it is held upright with the wheels still.
+
+---
+
 ## Roadmap
 
 - [ ] Migrate from complementary filter to a **Kalman filter** for attitude estimation

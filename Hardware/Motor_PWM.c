@@ -59,7 +59,7 @@ static void Motor_Left_PWM_Init(void)
     TIM_OutputCompareInitStructure.TIM_OutputNState = TIM_OutputNState_Disable;
     TIM_OutputCompareInitStructure.TIM_OCNIdleState = TIM_OCNIdleState_Reset;
     TIM_OC1Init(TIM1, &TIM_OutputCompareInitStructure);
-    /* Preload: duty changes at the next period, no glitch pulses */
+    /* Pitfall: without preload, mid-period duty changes caused glitch pulses */
     TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
     /* Required on advanced timer TIM1 */
     TIM_CtrlPWMOutputs(TIM1, ENABLE);

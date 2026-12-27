@@ -99,7 +99,7 @@ static uint8_t MPU6050_ReadReg(uint8_t reg)
     I2C_SendData(I2C1, reg);
     MPU6050_WaitEvent(I2C_EVENT_MASTER_BYTE_TRANSMITTING);
 
-    /* Repeated START to switch to read */
+    /* Pitfall: the first version missed this repeated START */
     I2C_GenerateSTART(I2C1, ENABLE);
     MPU6050_WaitEvent(I2C_EVENT_MASTER_MODE_SELECT);
 

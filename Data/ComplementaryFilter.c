@@ -134,7 +134,7 @@ static uint8_t Win_Feed(int16_t gx, int16_t gz)
     if(gx > Win_MaxX) Win_MaxX = gx;
     if(gz < Win_MinZ) Win_MinZ = gz;
     if(gz > Win_MaxZ) Win_MaxZ = gz;
-    // Check Z too, or turning the car by hand becomes yaw bias and it spins
+    // Pitfall: checking only X stored hand-turning as yaw bias, the car spun while balancing
     if(Win_MaxX - Win_MinX > STILL_BAND_LSB || Win_MaxZ - Win_MinZ > STILL_BAND_LSB)
     {
         Win_Reset();
@@ -144,7 +144,7 @@ static uint8_t Win_Feed(int16_t gx, int16_t gz)
     Win_SumZ += gz;
     if(++Win_Count < CALIB_SAMPLES) return 0;
 
-    // Reject slow steady rotation that peak-to-peak cannot see
+    // Pitfall: slow steady rotation passed the peak-to-peak check and became bias
     float acc_change = Filter_ACCL() - Win_StartAcc;
     if(acc_change > 1.0f || acc_change < -1.0f)
     {

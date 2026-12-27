@@ -69,6 +69,7 @@ void ADC_Battery_TIM_Init(void)
   */
 void ADC_Battery_Init(void)
 {
+    /* Pitfall: the reset default PCLK2/2 = 36 MHz overclocked the ADC, readings were off */
     RCC_ADCCLKConfig(RCC_PCLK2_Div6); // ADC max is 14, 72/6=12
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_ADC1,  ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
@@ -78,6 +79,7 @@ void ADC_Battery_Init(void)
     GPIO_InitStructure.GPIO_Pin  = GPIO_Pin_0;
     GPIO_Init(GPIOB, &GPIO_InitStructure);
 
+    /* Pitfall: short sample times with the ~2 kOhm divider read low */
     ADC_InjectedChannelConfig(ADC1, ADC_Channel_8, 1, ADC_SampleTime_239Cycles5);
 
     ADC_ExternalTrigInjectedConvConfig(ADC1, ADC_ExternalTrigInjecConv_T2_TRGO);
@@ -131,7 +133,7 @@ void ADC1_2_IRQHandler(void)
     {
         Voltage_Anal = ADC_GetInjectedConversionValue(ADC1, ADC_InjectedChannel_1);
 
-        /* Low-pass (tau ~0.2 s) so motor ripple does not flicker the LEDs */
+        /* Pitfall: motor ripple flickered the LEDs at level boundaries, low-pass tau ~0.2 s */
         float v_now = Voltage_Anal / 4095.0f * 8.4f;
         if(Vbat == 0.0f) Vbat = v_now;
         else             Vbat += 0.05f * (v_now - Vbat);
